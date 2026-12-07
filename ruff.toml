@@ -1,0 +1,3 @@
+[lint]
+# Per-item failures are reported, never allowed to abort the whole run.
+ignore = ["BLE001"]

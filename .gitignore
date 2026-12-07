@@ -1,0 +1,9 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+*.tmp
+# Personal working notes, kept out of the public repo
+SESSION-HANDOFF-*.md
+# Stale personal config copy; renovo writes its own to ~/renovo/config.toml
+/config.toml
