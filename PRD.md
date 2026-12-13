@@ -184,6 +184,7 @@ While an item is applied, its `→` heading and a single self-updating line belo
     failed: code signature team mismatch: installed=ABCDE12345 download=None
 → brew: python@3.14  3.14.0  → 3.14.1
   ⠴ 0:42  ==> Pouring python@3.14--3.14.1.arm64_sequoia.bottle.tar.gz
+  press S to skip
 ```
 
 - The status is, whichever is most recent:
@@ -195,7 +196,7 @@ While an item is applied, its `→` heading and a single self-updating line belo
 - The live lines never wrap: they are redrawn at the current terminal width less a 20-column margin, truncated with an ellipsis, so resizing the window — including narrowing it — doesn't leave stale copies behind.
 - The header row and each `✓`/`✗` line are truncated to the terminal width when printed; a failure reason beneath may wrap so it is never cut. Already-printed lines are not re-laid out on later resizes.
 - The result line is a green `✓` or red `✗` with the heading and duration; a failure adds its reason on the line beneath.
-- Item name, current version, latest version, and duration are padded into aligned columns across the whole run, under a bold `Item / Current / Latest / Time` header printed once before the first item. In a terminal, the header ends with a dim `press S to skip the running item`.
+- Item name, current version, latest version, and duration are padded into aligned columns across the whole run, under a bold `Item / Current / Latest / Time` header printed once before the first item. In a terminal, a dim `press S to skip` line sits directly below the running item's status line, until `S` is pressed.
 - Before a command that needs `sudo`, if sudo would ask for a password (its cached credentials have expired), the live lines pause while credentials are validated, and the password prompt names the item, so it is never overdrawn. With credentials still cached, nothing pauses. The prompt stays in scrollback and the live lines resume below it; nothing printed earlier is erased.
 - If that validation fails (wrong password, Ctrl-C), the item fails with `sudo authentication failed`. The command itself then runs as `sudo -n`, so it can never prompt again: a second prompt would be hidden under the live line, and the `S` reader would consume what's typed, leaving the run stuck indefinitely. If sudo still asks for a password, the item fails at once with sudo's error.
 - **Skipping with `S`.** In a terminal, pressing `S` at any point while an item applies skips it, whatever the item is doing (§6.2). The quit wait names the key: `waiting up to 5:00 for Firefox to quit · press S to skip it`.

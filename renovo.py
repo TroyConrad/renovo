@@ -82,7 +82,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Plugins `import renovo`; make that resolve to this module even when run as __main__.
 sys.modules.setdefault("renovo", sys.modules[__name__])
@@ -350,7 +350,10 @@ class Activity:
     def __rich__(self):
         status = Text.assemble("  ", self.spinner.render(time.monotonic()), f" {self.elapsed()}  ", (self.line, "dim"),
                                no_wrap=True, overflow="ellipsis")
-        lines = status if self.verbose else Group(Text(f"→ {self.heading}", no_wrap=True, overflow="ellipsis"), status)
+        rows = [status] if self.verbose else [Text(f"→ {self.heading}", no_wrap=True, overflow="ellipsis"), status]
+        if sys.stdin.isatty() and not self.honored:  # the S reader only runs on a terminal
+            rows.append(Text("  press S to skip", style="dim"))
+        lines = Group(*rows)
         return Constrain(lines, console.width - LIVE_MARGIN)
 
     def result_line(self, result):
@@ -1453,8 +1456,9 @@ def cmd_apply(args):
         list(ex.map(lambda m: safe(m.snapshot, plugin_name(m), d), [m for m in load_plugins()[0] if hasattr(m, "snapshot")]))
     console.print(f"Snapshot: {d}")
     header, lines = headings(todo)
-    console.print(fit(Text.assemble((header, "bold"), ("   press S to skip the running item" if sys.stdin.isatty() else "", "dim"))))
-    with sudo_session():
+    with sudo_session():  # its password prompt, if any, comes before the table heading
+        console.print()
+        console.print(fit(Text(header, style="bold")))
         for i, heading in zip(todo, lines, strict=True):
             with activity(heading, args.verbose) as a:
                 try:
