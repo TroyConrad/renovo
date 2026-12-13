@@ -372,7 +372,7 @@ Snapshots record versions only; app bundles are not archived (a deliberate size 
 | `skip_auto_updating` | `true` reports apps whose Homebrew cask says they update themselves without downloading and applying them (default `false`) |
 | `skip_running` | `true` skips direct-download updates of running apps instead of quitting them (default `false`); `apply --[no-]skip-running` overrides it per run |
 | `topgrade_heavy` | topgrade step IDs shown as `opaque` instead of `update` (default `["containers", "ollama"]`: large pulls). Like light topgrade rows, opaque rows have no versions, so they count as major for `--level` |
-| `[kandji_apps]` | App name → MDM library item name, for items whose names don't contain the app name |
+| `[kandji_apps]` | App name → MDM library item name, for items not named after the app (others match only an item that is the app's name, optionally followed by "for ...", "(Mac)" or a version) |
 | `[[binary]]` | Ad-hoc standalone CLI tools. Fields: name, path, version command, version regex, latest source (GitHub repo or plain-text URL), optional install command template with version and path placeholders (enables apply and undo) |
 
 Vendor CLIs with their own plugins are not configured here.

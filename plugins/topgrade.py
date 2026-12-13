@@ -25,6 +25,7 @@ HEAVY = ["containers", "ollama"]
 QUIET = ["--no-ask-retry", "--notify-end", "never"]
 STEPS_CACHE = CACHE / "topgrade-steps.json"
 STEPS_MAX_AGE = 24 * 3600
+STEPS_FORMAT = 2  # part of the cache key: bump when title() changes, so steps found the old way are probed again
 
 
 def covered():
@@ -35,8 +36,10 @@ def covered():
 def title(step):
     """The step's section title if a dry run of it alone does anything, else None."""
     text = Text.from_ansi(out(["topgrade", "--dry-run", *QUIET, "--only", step])).plain
-    m = re.search(r"^―― [\d:]+ - (.+?) ――$", text, re.MULTILINE)
-    return m.group(1) if m and m.group(1) != "Summary" else None
+    # After a major upgrade topgrade heads every run with a "Topgrade vN Breaking Changes" section: not the step's.
+    heads = (h for h in re.findall(r"^―― [\d:]+ - (.+?) ――$", text, re.MULTILINE) if not h.endswith("Breaking Changes"))
+    head = next(heads, None)
+    return head if head != "Summary" else None
 
 
 def probe(skip):
@@ -50,7 +53,7 @@ def probe(skip):
 def active_steps(binary):
     """probe(), cached while topgrade's binary and config and the covered steps are unchanged, for up to a day."""
     conf, skip = HOME / ".config/topgrade.toml", sorted(covered())
-    key = [os.path.realpath(binary), os.stat(binary).st_mtime, conf.stat().st_mtime if conf.exists() else 0, skip]
+    key = [STEPS_FORMAT, os.path.realpath(binary), os.stat(binary).st_mtime, conf.stat().st_mtime if conf.exists() else 0, skip]
     try:
         cached = json.loads(STEPS_CACHE.read_text())
         if cached["key"] == key and time.time() - cached["time"] < STEPS_MAX_AGE:

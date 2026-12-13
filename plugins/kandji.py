@@ -19,12 +19,24 @@ def parse(stdout, overrides, app_names):
     lines = [Text.from_ansi(ln).plain.strip() for ln in stdout.splitlines()]
     lines = [ln for ln in lines if ln and ln != "Available Items"]
     matched = {a: i for a, i in overrides.items() if i in lines}
+    # The item must be the app's name, ignoring case and a trailing "(Mac)" or version, optionally followed by
+    # " for ..." ("Claude for Desktop"). Any word match would tie short names like "Code" or "Docker" to unrelated
+    # items ("Visual Studio Code Insiders"), which apply would then install. Other names go in kandji_apps.
+    cores = [(core(ln), ln) for ln in lines]
     for name in app_names:
-        if name not in matched:
-            hit = next((ln for ln in lines if re.search(rf"\b{re.escape(name)}\b", ln, re.IGNORECASE)), None)
-            if hit:
-                matched[name] = hit
+        if name in matched:
+            continue
+        n = core(name)
+        hit = next((ln for c, ln in cores if c == n or c.startswith(n + " for ")), None)
+        if hit:
+            matched[name] = hit
     return matched, len(lines)
+
+
+def core(name):
+    """name lowercased, without a trailing parenthesised note or version number."""
+    name = re.sub(r"\s*\([^)]*\)$", "", name.strip())
+    return re.sub(r"\s+v?\d+(?:\.\d+)*$", "", name).casefold()
 
 
 @once

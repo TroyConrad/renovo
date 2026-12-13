@@ -48,7 +48,7 @@ def fake_download(name=None, data=b"xar!rest", calls=None):
             calls.append(url)
         (f := dest_dir / (name or fallback)).parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(data)
-        return f
+        return f, {}
     return download
 
 
@@ -587,7 +587,8 @@ def test_quit_app_polls_the_apps_processes_without_osascript():
          mock.patch.object(su, "processes", return_value=procs), mock.patch.object(su, "alive", side_effect=[True, False]) as alive, \
          mock.patch.object(su, "config", return_value={}), mock.patch.object(su.time, "sleep"):
         assert su.quit_app(zoom) is True
-    assert out.call_count == 1 and [c.args for c in alive.call_args_list] == [(77,), (77,)]
+    out.assert_not_called()  # the process table already says it's running
+    assert [c.args for c in alive.call_args_list] == [(77,), (77,)]
 
 
 def test_quit_app_skip_running_never_asks_to_quit():
@@ -876,7 +877,7 @@ def test_download_name(disposition, final_url, name):
 def test_download_names_file_from_response(tmp_path):
     with mock.patch.object(su, "http_get", return_value=fake_response([b"PK"], url="https://x/files/App%201.2.zip")), \
          mock.patch.object(su, "step"):
-        f = su.download("https://x/latest", tmp_path / "work", fallback="App")
+        f, _ = su.download("https://x/latest", tmp_path / "work", fallback="App")
     assert f == tmp_path / "work" / "App 1.2.zip" and f.read_bytes() == b"PK"
 
 
@@ -894,6 +895,14 @@ def test_failed_install_keeps_download_for_the_next_run():
     assert not (su.DOWNLOADS / "Outlook").exists()  # installed: the kept download is gone
 
 
+def kept(key, file, meta):
+    """A finished download of `file` kept in DOWNLOADS/key from an earlier run, recorded with meta (None: unrecorded)."""
+    (d := su.DOWNLOADS / key).mkdir(parents=True)
+    (d / file).write_bytes(b"xar!old")
+    if meta:
+        (d / ".fetched.json").write_text(su.json.dumps({**meta, "file": file}))
+
+
 @pytest.mark.parametrize(("meta", "redownloads"), [
     ({"url": "https://x/o.pkg", "sha256": "abc"}, False),
     ({"url": "https://x/old.pkg", "sha256": "abc"}, True),  # a newer version
@@ -901,11 +910,7 @@ def test_failed_install_keeps_download_for_the_next_run():
     (None, True),  # no record: the earlier download never finished
 ])
 def test_fetch_reuses_only_a_finished_download_of_the_same_url(meta, redownloads):
-    d = su.DOWNLOADS / "Outlook"
-    d.mkdir(parents=True)
-    (d / "o.pkg").write_bytes(b"xar!old")
-    if meta:
-        (d / ".fetched.json").write_text(su.json.dumps({**meta, "file": "o.pkg", "kind": "pkg"}))
+    kept("Outlook", "o.pkg", meta and {**meta, "kind": "pkg"})
     with mock.patch.object(su, "download", side_effect=fake_download("o.pkg", b"xar!new")) as dl, mock.patch.object(su, "step"):
         f, kind = su.fetch("https://x/o.pkg", "Outlook", "abc")
     assert (dl.called, f.read_bytes(), kind) == (redownloads, b"xar!new" if redownloads else b"xar!old", "pkg")
@@ -1094,6 +1099,149 @@ def test_version_flag(capsys):
     with mock.patch.object(su.sys, "argv", ["renovo", "--version"]), pytest.raises(SystemExit):
         su.main()
     assert capsys.readouterr().out.strip() == f"renovo {su.__version__}"
+
+# ---------- review fixes ----------
+
+def test_topgrade_title_skips_the_breaking_changes_notice():
+    tg = PLUGINS["topgrade"]
+    notice = "―― 12:00:00 - Topgrade v18 Breaking Changes ――\nSomething changed.\n"
+    with mock.patch.object(tg, "out", return_value=notice + "―― 12:00:01 - Zed ――\nDry running: x\n"):
+        assert tg.title("zed") == "Zed"
+    with mock.patch.object(tg, "out", return_value=notice + "―― 12:00:01 - Summary ――\n"):
+        assert tg.title("zed") is None
+
+
+SOFTWAREUPDATE = """Software Update Tool
+
+Finding available software
+Software Update found the following new or updated software:
+* Label: macOS Sonoma 14.6-23G80
+\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 2964012KiB, Recommended: YES, Action: restart, 
+* Label: macOS Sequoia 15.2-24C101
+\tTitle: macOS Sequoia 15.2, Version: 15.2, Size: 6000000KiB, Recommended: YES, Action: restart, 
+* Label: Safari18.1SonomaAuto-18.1
+\tTitle: Safari, Version: 18.1, Size: 160000KiB, Recommended: YES, 
+* Label: Command Line Tools for Xcode-16.0
+\tTitle: Command Line Tools for Xcode, Version: 16.0, Size: 900000KiB, Recommended: YES, 
+"""
+
+
+def test_macos_restart_and_non_os_updates():
+    mac = PLUGINS["macos"]
+    with mock.patch.object(mac, "out", return_value="14.5"), \
+         mock.patch.object(mac, "run", return_value=SimpleNamespace(stdout=SOFTWAREUPDATE, stderr="")):
+        rows = {r.name: r for r in mac.check(SimpleNamespace(list_all=False))}
+    minor, major = rows["macOS Sonoma 14.6-23G80"], rows["macOS Sequoia 15.2-24C101"]
+    assert (minor.current, minor.note, bool(minor.apply)) == ("14.5", "macOS Sonoma 14.6 (restart)", True)
+    assert major.apply is None and "major upgrade" in major.note
+    for label in ("Safari18.1SonomaAuto-18.1", "Command Line Tools for Xcode-16.0"):
+        assert rows[label].apply and rows[label].current == "" and "major" not in rows[label].note
+    with mock.patch.object(mac, "run") as run:
+        minor.apply()
+    assert run.call_args[0][0][-1] == "-R"
+    with mock.patch.object(mac, "run") as run:
+        rows["Safari18.1SonomaAuto-18.1"].apply()
+    assert "-R" not in run.call_args[0][0]
+
+
+def test_replace_app_ignores_the_applications_link_in_a_disk_image(tmp_path):
+    installed = tmp_path / "Applications"
+    (installed / "Foo Bar.app").mkdir(parents=True)
+    (src := tmp_path / "src").mkdir()
+    (new := src / "Foo.app").mkdir()
+    (src / "Applications").symlink_to(installed)
+    assert list(su.app_bundles(src)) == [new]
+
+
+def test_app_bundles_does_not_look_inside_bundles(tmp_path):
+    (tmp_path / "A.app" / "Contents" / "Helpers" / "H.app").mkdir(parents=True)
+    (tmp_path / "dir" / "B.app").mkdir(parents=True)
+    assert list(su.app_bundles(tmp_path)) == [tmp_path / "A.app", tmp_path / "dir" / "B.app"]
+
+
+def test_quit_app_without_bundle_id_uses_the_process_table():
+    app = fake_app("NoId")
+    procs = {77: (1, "/Applications/NoId.app/Contents/MacOS/noid")}
+    with mock.patch.object(su, "out") as out, mock.patch.object(su, "run") as run, \
+         mock.patch.object(su, "processes", return_value=procs), mock.patch.object(su, "alive", side_effect=[True, False]), \
+         mock.patch.object(su, "config", return_value={}), mock.patch.object(su.time, "sleep"):
+        assert su.quit_app(app) is True
+    out.assert_not_called()
+    assert 'tell application "/Applications/NoId.app" to quit' in run.call_args[0][0]
+    with mock.patch.object(su, "out") as out, mock.patch.object(su, "processes", return_value={}):
+        assert su.quit_app(app) is False
+    out.assert_not_called()
+
+
+def test_mas_matches_outdated_apps_by_store_id():
+    mas = PLUGINS["mas"]
+    wa = fake_app("WhatsApp", "24.1", bundle_id="net.whatsapp.WhatsApp", mas=True)
+    listing = '{"adamID": 310633997, "bundleID": "net.whatsapp.WhatsApp",\n "name": "WhatsApp"}\n{"adamID": 1, "bundleID": "x"}'
+    outputs = {"outdated": "310633997 WhatsApp Messenger (24.1 -> 24.2)", "list": listing}
+    with mock.patch.object(mas.shutil, "which", return_value="/bin/mas"), mock.patch.object(mas, "apps", return_value=[wa]), \
+         mock.patch.object(mas, "out", side_effect=lambda argv, **kw: outputs[argv[1]]), mock.patch.object(mas, "run") as run:
+        [row] = mas.check(su.Ctx({}))
+        assert (row.status, row.latest) == ("update", "24.2")
+        row.apply()
+    assert run.call_args[0][0] == ["mas", "upgrade", "310633997"]
+
+
+def test_kandji_parse_needs_the_whole_name():
+    lines = "Available Items\nVisual Studio Code Insiders\nDocker Compose Helper\nDocker\nNotes Sync 2.0\nSlack (Universal)\n"
+    matched, _ = PLUGINS["kandji"].parse(lines, {}, ["Code", "Docker", "Notes", "Slack"])
+    assert matched == {"Docker": "Docker", "Slack": "Slack (Universal)"}
+
+
+def test_vagrant_names_the_missing_checksum():
+    vg = PLUGINS["vagrant"]
+    with mock.patch.object(vg, "http_text", return_value="abc  vagrant_2.4.0_darwin_amd64.dmg"), \
+         mock.patch.object(vg, "arch", return_value="arm64"), \
+         pytest.raises(RuntimeError, match="no vagrant_2.4.0_darwin_arm64.dmg in vagrant_2.4.0_SHA256SUMS"):
+        vg.install("2.4.0")
+
+
+@pytest.mark.parametrize(("head", "redownloads"), [
+    ({"ETag": '"v1"'}, False),
+    ({"ETag": '"v2"'}, True),  # the fixed URL now serves a newer release
+    ({}, True),  # nothing to compare
+])
+def test_fetch_checks_an_unpinned_kept_download_is_still_current(head, redownloads):
+    kept("Dynalist", "D.dmg", {"url": "https://x/latest", "sha256": None, "kind": "dmg",
+                               "validators": {"final_url": "https://cdn/D.dmg", "ETag": '"v1"'}})
+    r = mock.Mock(url="https://cdn/D.dmg", headers=head)
+    with mock.patch.object(su, "http_head", return_value=r), mock.patch.object(su, "step"), \
+         mock.patch.object(su, "download", side_effect=fake_download("D.dmg", b"new")) as dl:
+        f, _ = su.fetch("https://x/latest", "Dynalist", None, kind="dmg")
+    assert (dl.called, f.read_bytes()) == (redownloads, b"new" if redownloads else b"xar!old")
+
+
+@pytest.mark.parametrize(("sha256", "error", "kept"), [
+    (None, RuntimeError("bad image"), False),
+    (None, su.Skip("app is running"), True),
+    ("abc", RuntimeError("bad image"), True),
+])
+def test_kept_download_drops_an_unverified_file_after_a_failure(sha256, error, kept):
+    with mock.patch.object(su, "download", side_effect=fake_download("f.dmg", b"x")), mock.patch.object(su, "step"), \
+         pytest.raises(type(error)), su.kept_download("https://x", "K", sha256, kind="dmg"):
+        raise error
+    assert (su.DOWNLOADS / "K").exists() is kept
+
+
+def test_undo_without_tty_or_yes_exits_cleanly():
+    with mock.patch.object(su.sys.stdin, "isatty", return_value=False), pytest.raises(SystemExit, match="TTY or --yes"):
+        su.cmd_undo(SimpleNamespace(yes=False, snapshot="x", only=None, exclude=None))
+
+
+def test_sudo_session_asks_once_then_keeps_credentials_fresh():
+    calls = []
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1 if argv[-1] == "true" else 0)
+    with mock.patch.object(su.sys.stdin, "isatty", return_value=True), mock.patch.object(su.os, "geteuid", return_value=501), \
+         mock.patch.object(su.subprocess, "run", side_effect=fake_run), mock.patch.object(su, "console"), su.sudo_session():
+        pass
+    assert calls[0] == ["sudo", "-n", "true"] and calls[1][:2] == ["sudo", "-v"]
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

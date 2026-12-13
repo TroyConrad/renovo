@@ -20,7 +20,9 @@ RELEASES = "https://releases.hashicorp.com/vagrant/{v}/"
 def install(version):
     base, name = RELEASES.format(v=version), f"vagrant_{version}_darwin_{arch()}.dmg"
     sums = http_text(f"{base}vagrant_{version}_SHA256SUMS")
-    want = next(line.split()[0] for line in sums.splitlines() if line.endswith(name))
+    want = next((line.split()[0] for line in sums.splitlines() if line.endswith(name)), None)
+    if not want:
+        raise RuntimeError(f"no {name} in vagrant_{version}_SHA256SUMS")
     with kept_download(base + name, "vagrant", want) as (f, _), mounted(f) as mnt:
         install_pkg(next(mnt.glob("*.pkg")), signer="HashiCorp")
 

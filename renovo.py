@@ -456,14 +456,49 @@ def activity(heading, verbose=False):
         ACTIVITY = None
 
 
+def sudo_cached(prefix=()):
+    """Whether sudo would run without asking for a password."""
+    return subprocess.run([*prefix, "sudo", "-n", "true"], capture_output=True, check=False).returncode == 0
+
+
+def sudo_ask(prompt, prefix=()):
+    """Ask for the sudo password (on the terminal; prompt takes sudo's % escapes) so later sudo commands needn't;
+    whether it was accepted."""
+    return subprocess.run([*prefix, "sudo", "-v", "-p", prompt], check=False).returncode == 0
+
+
+@contextlib.contextmanager
+def sudo_session():
+    """Have the invoking user's sudo credentials cached for the whole apply, refreshed every minute. Commands that
+    call sudo themselves (brew installing a pkg cask, topgrade steps, updater) would otherwise prompt under the live
+    line, where the S reader takes what's typed: the item would hang until sudo gave up. Without a TTY, nothing."""
+    # Raw subprocess, not run(): as_invoker would drop a leading "sudo" under root. Under sudo it's the user's own
+    # sudo that commands like brew call, so that is the one to keep fresh.
+    prefix = ["sudo", "-u", SUDO_USER] if os.geteuid() == 0 else []
+    ok = sys.stdin.isatty() and (os.geteuid() != 0 or bool(SUDO_USER))
+    if ok and not sudo_cached(prefix):
+        console.print("[dim]Some updates (package installers, topgrade steps) run sudo; it asks once, now.[/]")
+        if not (ok := sudo_ask("sudo password for %u: ", prefix)):
+            console.print("[yellow]No sudo credentials: an update that needs sudo may fail.[/]")
+    stop = threading.Event()
+    if ok:
+        def refresh():
+            while not stop.wait(60):
+                subprocess.run([*prefix, "sudo", "-n", "-v"], capture_output=True, check=False)
+        threading.Thread(target=refresh, daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
+
+
 def follow(cmd, env, show):
     """subprocess.run with captured output, echoing each line to the activity line when `show`."""
     if cmd[0] == "sudo" and os.geteuid():
         # A sudo password prompt would be overdrawn by the live line: when sudo would ask, prompt with it paused.
-        if subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode:
+        if not sudo_cached():
             with ACTIVITY.paused():
-                ok = subprocess.run(["sudo", "-v", "-p", f"  sudo password for {ACTIVITY.heading.replace('%', '%%')}: "],
-                                    check=False).returncode == 0
+                ok = sudo_ask(f"  sudo password for {ACTIVITY.heading.replace('%', '%%')}: ")
             if not ok:
                 raise RuntimeError("sudo authentication failed")
         # -n: never prompt again. A prompt now would be invisible under the live line, and the S reader would
@@ -858,10 +893,11 @@ def download_name(r, fallback):
 
 
 def download(url, dest_dir: Path, sha256=None, fallback="download"):
-    """Stream url into dest_dir under download_name's name, verifying sha256 when given (Homebrew's "no_check" skips
-    it). Returns the file's path."""
+    """Stream url into dest_dir under download_name's name, verifying sha256 when pinned. Returns (path, the
+    response's validators())."""
     h, done, t0 = hashlib.sha256(), 0, time.monotonic()
     with http_get(url, stream=True, timeout=120) as r:
+        seen = validators(r)
         dest = dest_dir / download_name(r, fallback)
         dest_dir.mkdir(parents=True, exist_ok=True)
         with dest.open("wb") as w:
@@ -877,9 +913,9 @@ def download(url, dest_dir: Path, sha256=None, fallback="download"):
                 else:
                     size = f"{done / 1e6:.1f}"
                 step(f"downloading {size} MB ·{done / 1e6 / max(time.monotonic() - t0, 1e-3):.1f} MB/s")
-    if sha256 and sha256 != "no_check" and h.hexdigest() != sha256:
+    if pinned(sha256) and h.hexdigest() != sha256:
         raise RuntimeError(f"sha256 mismatch: {h.hexdigest()} != {sha256}")
-    return dest
+    return dest, seen
 
 
 @contextlib.contextmanager
@@ -895,34 +931,67 @@ def mounted(dmg: Path):
         run(["hdiutil", "detach", "-force", mnt])
 
 
+def pinned(sha256):
+    """Whether sha256 fixes a download's content (Homebrew's "no_check" and None don't)."""
+    return bool(sha256) and sha256 != "no_check"
+
+
+def validators(r):
+    """What identifies the file a response serves: its final URL plus whichever of ETag, Last-Modified and
+    Content-Length the server sent."""
+    return {"final_url": r.url, **{h: r.headers[h] for h in ("ETag", "Last-Modified", "Content-Length") if r.headers.get(h)}}
+
+
+def unchanged(url, kept):
+    """Whether url still serves the file whose validators were kept. Needs an ETag or Last-Modified to compare: a
+    fixed "latest" URL with neither can't say, so it is downloaded again."""
+    if not kept.keys() & {"ETag", "Last-Modified"}:
+        return False
+    try:
+        now = validators(http_head(url, allow_redirects=True))
+    except Exception:  # offline or refused: don't trust the kept file
+        return False
+    common = now.keys() & kept.keys()
+    return bool(common & {"ETag", "Last-Modified"}) and all(now[h] == kept[h] for h in common)
+
+
 def fetch(url, key, sha256=None, kind=None):
     """Download url into DOWNLOADS/key and return (file, kind), reusing the file from an earlier run if it came from
-    the same url and sha256. kind (zip/dmg/pkg/tar, or "bin" for a bare executable) is sniffed unless given. The file
-    keeps its server name (download_name), with kind's extension added if missing.
+    the same url and sha256 and, when no sha256 pins its content, the url still serves the same file (a fixed
+    "latest" URL may have moved on to a newer release). kind (zip/dmg/pkg/tar, or "bin" for a bare executable) is
+    sniffed unless given. The file keeps its server name (download_name), with kind's extension added if missing.
     Install through kept_download, which deletes it once installed, so only failed installs leave one behind."""
     d = DOWNLOADS / key
     meta, want = d / ".fetched.json", {"url": url, "sha256": sha256}  # a dot name: download_name never produces one
     try:
         m = json.loads(meta.read_text())
-        if {k: m.get(k) for k in want} == want and (d / m["file"]).is_file():
+        if {k: m.get(k) for k in want} == want and (d / m["file"]).is_file() and \
+                (pinned(sha256) or unchanged(url, m.get("validators", {}))):
             step("using the download kept from an earlier run")
             return d / m["file"], m["kind"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     shutil.rmtree(d, ignore_errors=True)  # a stale version or an interrupted download
-    f = download(url, d, sha256, fallback=key)
+    f, seen = download(url, d, sha256, fallback=key)
     kind = kind or sniff(f)
     if kind in ("zip", "dmg", "pkg") and f.suffix.lower() != f".{kind}":  # installer rejects a package path without .pkg
         f = f.rename(f.with_name(f"{f.name}.{kind}"))
-    atomic_write(meta, json.dumps({**want, "file": f.name, "kind": kind}))  # written last: marks the download complete
+    # Written last: marks the download complete.
+    atomic_write(meta, json.dumps({**want, "file": f.name, "kind": kind, "validators": seen}))
     return f, kind
 
 
 @contextlib.contextmanager
 def kept_download(url, key, sha256=None, kind=None):
-    """fetch() for a with-block that installs the file: the download is deleted only if the block succeeds, so a
-    failed (or skipped) install keeps it for the next run."""
-    yield fetch(url, key, sha256, kind)
+    """fetch() for a with-block that installs the file: the download is deleted if the block succeeds, so a failed
+    (or skipped) install keeps it for the next run. A download no sha256 verified is kept only after a skip: a
+    failure may come from the file itself, which a retry would otherwise install again."""
+    try:
+        yield fetch(url, key, sha256, kind)
+    except Exception as e:
+        if not isinstance(e, Skip) and not pinned(sha256):
+            shutil.rmtree(DOWNLOADS / key, ignore_errors=True)
+        raise
     shutil.rmtree(DOWNLOADS / key, ignore_errors=True)
 
 
@@ -979,10 +1048,22 @@ def install_app(app: App, url, sha256, key=None):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def app_bundles(d: Path, depth=3):
+    """.app bundles up to depth levels under d, not looking inside bundles and never following a symlink: nearly every
+    disk image links Applications -> /Applications, which would offer the installed apps themselves."""
+    for p in sorted(d.iterdir()):
+        if p.is_symlink() or not p.is_dir():
+            continue
+        if p.suffix == ".app":
+            yield p
+        elif depth > 1:
+            yield from app_bundles(p, depth - 1)
+
+
 def replace_app(app: App, src: Path):
     """Swap app for the matching .app (or install the lone .pkg) found under src, a writable scratch dir whose app is
     modified and then moved into place."""
-    cands = [p for pat in ("*.app", "*/*.app", "*/*/*.app") for p in src.glob(pat) if "Contents" not in p.relative_to(src).parts]
+    cands = list(app_bundles(src))
     new = next((p for p in cands if p.name == app.path.name), cands[0] if len(cands) == 1 else None)
     if not new:
         pkgs = list(src.glob("*.pkg"))
@@ -1049,18 +1130,22 @@ def alive(pid):
 
 
 def quit_app(app: App):
-    running = lambda: out(["osascript", "-e", f'application id "{app.bundle_id}" is running']) == "true"
-    if not running():
+    exe = f"{app.path}/Contents/MacOS/"
+    pids = [pid for pid, (_, comm) in processes().items() if comm.startswith(exe)]
+    if pids:
+        running = lambda: any(map(alive, pids))  # polled every second: no AppleScript process per poll
+    elif app.bundle_id:  # e.g. a helper-launched executable outside Contents/MacOS
+        running = lambda: out(["osascript", "-e", f'application id "{app.bundle_id}" is running']) == "true"
+        if not running():
+            return False
+    else:
         return False
     if SKIP_RUNNING:
         raise Skip("app is running (skip_running)")
     timeout = config().get("quit_timeout", 300)
-    exe = f"{app.path}/Contents/MacOS/"
-    if pids := [pid for pid, (_, comm) in processes().items() if comm.startswith(exe)]:
-        running = lambda: any(map(alive, pids))  # polled every second: no AppleScript process per poll
     # Don't wait on the reply: an app showing a save dialog would block osascript, not just delay the quit.
-    run(["osascript", "-e", "ignoring application responses", "-e", f'tell application id "{app.bundle_id}" to quit',
-         "-e", "end ignoring"])
+    target = f'application id "{app.bundle_id}"' if app.bundle_id else f'application "{app.path}"'
+    run(["osascript", "-e", "ignoring application responses", "-e", f"tell {target} to quit", "-e", "end ignoring"])
     deadline = time.monotonic() + timeout
     step(f"waiting up to {clock(timeout)} for {app.name} to quit" + (" · press S to skip it" if sys.stdin.isatty() else ""))
     while time.monotonic() < deadline:
@@ -1297,6 +1382,12 @@ def headings(items):
     return f"  {header} {'Time':>7}", lines  # "  " sits over the ✓/✗/→ mark
 
 
+def need_tty(args, cmd):
+    """Exit when confirm() would have no terminal to ask on."""
+    if not args.yes and not sys.stdin.isatty():
+        sys.exit(f"{cmd} needs a TTY or --yes")
+
+
 def confirm(yes):
     return yes or input("Proceed? [y/N] ").strip().lower() == "y"
 
@@ -1312,8 +1403,7 @@ def write_manifest(d: Path, items):
 
 def cmd_apply(args):
     global LOG, SKIP_RUNNING
-    if not args.yes and not sys.stdin.isatty():
-        sys.exit("apply needs a TTY or --yes")
+    need_tty(args, "apply")
     SKIP_RUNNING = config().get("skip_running", False) if args.skip_running is None else args.skip_running
     shown, level = statuses(args.status), limit(args.level)
     items = check_all(args.only, args.exclude, shown, opt_in=args.os)  # OPT_IN sources aren't even checked without --os
@@ -1339,17 +1429,18 @@ def cmd_apply(args):
     console.print(f"Snapshot: {d}")
     header, lines = headings(todo)
     console.print(fit(Text.assemble((header, "bold"), ("   press S to skip the running item" if sys.stdin.isatty() else "", "dim"))))
-    for i, heading in zip(todo, lines, strict=True):
-        with activity(heading, args.verbose) as a:
-            try:
-                i.apply()
-                i.result = "applied"
-            except Skip as e:
-                i.result = f"skipped: {e}"
-            except Exception as e:
-                i.result = f"failed: {str(e)[:300]}"
-        console.print(a.result_line(i.result))
-        write_manifest(d, items)
+    with sudo_session():
+        for i, heading in zip(todo, lines, strict=True):
+            with activity(heading, args.verbose) as a:
+                try:
+                    i.apply()
+                    i.result = "applied"
+                except Skip as e:
+                    i.result = f"skipped: {e}"
+                except Exception as e:
+                    i.result = f"failed: {str(e)[:300]}"
+            console.print(a.result_line(i.result))
+            write_manifest(d, items)
     show([i for i in items if i.result], f"Results — snapshot {d.name}")
     console.print(f"Undo: renovo undo {d.name} [--only PLUGIN[:ITEM] ...]")
 
@@ -1369,6 +1460,7 @@ def undo_one(i):
 
 def cmd_undo(args):
     global LOG
+    need_tty(args, "undo")
     d = SNAPSHOTS / args.snapshot
     manifest = json.loads((d / "manifest.json").read_text())
     only, exclude = patterns(args.only), patterns(args.exclude)
