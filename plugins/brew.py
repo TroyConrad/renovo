@@ -1,11 +1,10 @@
 """Homebrew formulae and casks. Formula upgrades keep the old keg so undo can relink it."""
 import json
-import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from renovo import Item, apps, cask_for, casks, out, run, up_to_date, vtuple
+from renovo import Item, artifact_apps, casks, once, out, run, up_to_date, vtuple
 
 ORDER = 10
 SLOW = True
@@ -16,15 +15,30 @@ UPGRADE_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1"}
 
 def claims(ctx):
     """Apps installed by a brew cask: brew updates them, so the generic apps plugin leaves them alone."""
+    return {a for names in installed_casks().values() for a in names}
+
+
+@once
+def installed_casks():
+    """{token: app names (no .app)} for every installed cask, from each one's install receipt: it covers casks from
+    taps too, which Homebrew's cask index (casks()) doesn't list. Reading the Caskroom avoids a ~0.7 s `brew list`."""
     brew = shutil.which("brew")
-    caskroom = Path(brew).parent.parent / "Caskroom" if brew else None  # listing it avoids a ~0.7 s `brew list --cask`
-    installed = set(os.listdir(caskroom)) if caskroom and caskroom.is_dir() else set()
-    return {a.name for a in apps() if (c := cask_for(a)) and c["token"] in installed} if installed else set()
+    if not brew or not (caskroom := Path(brew).parent.parent / "Caskroom").is_dir():
+        return {}
+    found = {}
+    for d in caskroom.iterdir():
+        try:
+            receipt = json.loads((d / ".metadata/INSTALL_RECEIPT.json").read_text())
+            found[d.name] = [n for a in receipt.get("uninstall_artifacts") or [] if isinstance(a, dict) for n in artifact_apps(a)]
+        except (OSError, ValueError, AttributeError):  # an old install without a receipt: the cask index knows it
+            found[d.name] = casks().get(f"token:{d.name}", {}).get("apps") or []
+    return found
 
 
 def cask_app(token):
-    """The app bundle a cask installs, so skip_apps and the running-terminal guard recognize its row."""
-    return next(iter(casks().get(f"token:{token}", {}).get("apps") or []), None)
+    """The app bundle an installed cask put in place, so skip_apps, the running-terminal guard and row merging
+    recognize its row."""
+    return next(iter(installed_casks().get(token, [])), None)
 
 
 def check(ctx):

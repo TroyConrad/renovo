@@ -8,7 +8,7 @@ import json
 import re
 import shutil
 
-from renovo import HOME, Skip, out, run, version_item
+from renovo import HOME, Skip, apps, clean_name, out, run, version_item
 
 ORDER = 65
 SLOW = True
@@ -33,14 +33,19 @@ def check(ctx):
     if not shutil.which("updater"):
         return []
     rollback = backups_on()
+    installed = {a.bundle_id: a for a in apps() if a.bundle_id}
     rows = []
     for r in json.loads(out(["updater", "outdated", "--json"]) or "[]"):
         if r.get("source") == "formula":
             continue
-        it = version_item(r["name"], r["current_version"], r["latest_version"], note=f"via updater ({r['source']})",
-                          apply=lambda bid=r["bundle_id"]: update(bid),
+        # The installed bundle, when there is one, so the row matches the other plugins' rows for the same app.
+        app = installed.get(r["bundle_id"])
+        # Unmatched (installed where apps() doesn't look): updater's name, which skip_apps can still match.
+        title, bundle = (app.title, app.name) if app else (clean_name(r["name"]),) * 2
+        it = version_item(title, r["current_version"], r["latest_version"],
+                          note=f"via updater ({r['source']})", apply=lambda bid=r["bundle_id"]: update(bid),
                           undo={"argv": ["updater", "rollback", r["name"]]} if rollback else None)
         if it.status == "update":  # an incomparable row would only shadow the owner's own
-            it.app = r["name"]
+            it.app = bundle
             rows.append(it)
     return rows
