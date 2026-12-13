@@ -30,7 +30,7 @@ def one(app, ctx):
 
 def check(ctx):
     claimed = ctx.claimed()
-    targets = [a for a in apps() if a.name not in claimed and ctx.wants("apps", a.name)]
+    targets = [a for a in apps() if a.name not in claimed and ctx.wants("apps", a.title, a.name)]
     with ThreadPoolExecutor(8) as ex:
         return list(ex.map(lambda a: one(a, ctx), targets))
 

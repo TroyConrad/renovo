@@ -30,8 +30,8 @@ def _scratch_cache(tmp_path, monkeypatch):
 
 # ---------- helpers ----------
 
-def fake_app(name, short="1.0", bundle_id="", mas=False):
-    return su.App(Path(f"/Applications/{name}.app"), name, bundle_id, short, "1", mas, None)
+def fake_app(name, short="1.0", bundle_id="", mas=False, title=""):
+    return su.App(Path(f"/Applications/{name}.app"), name, bundle_id, short, "1", mas, None, title)
 
 
 def fake_plugin(name, rows=(), **attrs):
@@ -242,7 +242,7 @@ def test_check_app_runs_for_each_installed_selected_app():
     found = {"A": fake_app("A"), "B": fake_app("B")}
     with mock.patch.object(su, "find_app", found.get):
         assert [i.name for i in su.check_plugin(mod, su.Ctx({}))] == ["A", "B"]
-        assert [i.name for i in su.check_plugin(mod, su.Ctx({}, wants=lambda p, n: n == "B"))] == ["B"]
+        assert [i.name for i in su.check_plugin(mod, su.Ctx({}, wants=lambda p, n, *_: n == "B"))] == ["B"]
 
 
 @pytest.mark.parametrize(("hide", "expected", "a_checked"), [
@@ -290,7 +290,7 @@ def test_wants_plugin(only, exclude, plugin, expected):
 def test_apps_plugin_checks_only_selected_unclaimed_apps():
     apps = PLUGINS["apps"]
     installed = [fake_app("Firefox"), fake_app("Zoom"), fake_app("Xcode")]
-    ctx = su.Ctx({}, [mock.Mock(spec=["APPS"], APPS=["Xcode"])], wants=lambda p, n: n != "Zoom")
+    ctx = su.Ctx({}, [mock.Mock(spec=["APPS"], APPS=["Xcode"])], wants=lambda p, n, *_: n != "Zoom")
     with mock.patch.object(apps, "apps", return_value=installed), mock.patch.object(apps, "cask_for", return_value=None):
         assert [i.name for i in apps.check(ctx)] == ["Firefox"]
 
@@ -458,7 +458,7 @@ def test_brew_cask_rows_name_their_app_and_skip_auto_update():
     data = '{"casks": [{"name": "iterm2", "installed_versions": ["3.5"], "current_version": "3.6"}]}'
     with mock.patch.object(brew.shutil, "which", return_value="/opt/homebrew/bin/brew"), mock.patch.object(brew, "run") as run, \
          mock.patch.object(brew, "out", return_value=data), \
-         mock.patch.object(brew, "casks", return_value={"token:iterm2": {"token": "iterm2", "apps": ["iTerm"]}}):
+         mock.patch.object(brew, "installed_casks", return_value={"iterm2": ["iTerm"]}):
         [row] = brew.check(su.Ctx({}))
         row.apply()
     assert row.app == "iTerm" and run.call_args[1]["env"] == {"HOMEBREW_NO_AUTO_UPDATE": "1"}
@@ -1241,6 +1241,68 @@ def test_sudo_session_asks_once_then_keeps_credentials_fresh():
          mock.patch.object(su.subprocess, "run", side_effect=fake_run), mock.patch.object(su, "console"), su.sudo_session():
         pass
     assert calls[0] == ["sudo", "-n", "true"] and calls[1][:2] == ["sudo", "-v"]
+
+
+def test_read_app_names_rows_like_the_app_names_itself(tmp_path):
+    for bundle, info, title in (("Beeper Desktop", {"CFBundleDisplayName": "Beeper", "CFBundleName": "Beeper"}, "Beeper"),
+                                ("Notes-Legacy Edition", {"CFBundleName": "Notes Legacy"}, "Notes Legacy"),
+                                ("WhatsApp", {"CFBundleDisplayName": "\u200eWhatsApp"}, "WhatsApp"),
+                                ("Plain", {}, "Plain")):
+        (c := tmp_path / f"{bundle}.app" / "Contents").mkdir(parents=True)
+        (c / "Info.plist").write_bytes(su.plistlib.dumps(info))
+        app = su.read_app(tmp_path / f"{bundle}.app")
+        assert (app.name, app.title) == (bundle, title)
+        row = su.fixed_item(app, su.Ctx({}), "ok", "")
+        assert (row.name, row.app) == (title, bundle)
+
+
+def test_only_and_except_match_the_bundle_name_too():
+    only, none = su.patterns(["apps:beeper desktop"]), []
+    assert su.wants_item("apps", "Beeper", only, none, "Beeper Desktop")
+    assert not su.wants_item("apps", "Beeper", none, su.patterns(["*:Beeper Desktop"]), "Beeper Desktop")
+
+
+def test_merge_matches_rows_by_the_bundle_they_update():
+    rows = [su.Item("Beeper", "4.3", "4.4", "update", plugin="apps", app="Beeper Desktop"),
+            su.Item("Beeper", "4.3", "4.4", "update", plugin="updater", app="Beeper Desktop"),
+            su.Item("Updater", "0.26", status="unknown", plugin="apps", app="Updater"),
+            su.Item("updater", "0.26", "0.27", "update", plugin="brew", app="Updater"),
+            su.Item("VNC Viewer", "6.21", status="unknown", plugin="apps", app="RealVNC Viewer"),
+            su.Item("VNC Viewer", "6.21", "8.6", "update", plugin="updater", app="RealVNC Viewer")]
+    kept = [(i.plugin, i.name) for i in su.merge_fallbacks(rows, {"updater"})]
+    assert kept == [("apps", "Beeper"), ("brew", "updater"), ("updater", "VNC Viewer")]
+
+
+def test_updater_names_rows_after_the_installed_bundle():
+    up = PLUGINS["updater"]
+    beeper = fake_app("Beeper Desktop", bundle_id="com.automattic.beeper.desktop", title="Beeper")
+    outdated = su.json.dumps([
+        {"name": "Beeper", "bundle_id": "com.automattic.beeper.desktop", "current_version": "4.3.386",
+         "latest_version": "4.3.418", "source": "brew-info"},
+        {"name": "\u200eGone", "bundle_id": "x.gone", "current_version": "1.0", "latest_version": "1.1", "source": "sparkle"}])
+    with mock.patch.object(up.shutil, "which", return_value="/bin/updater"), mock.patch.object(up, "apps", return_value=[beeper]), \
+         mock.patch.object(up, "out", return_value=outdated), mock.patch.object(up, "backups_on", return_value=False):
+        rows = up.check(su.Ctx({}))
+    assert [(r.name, r.app) for r in rows] == [("Beeper", "Beeper Desktop"), ("Gone", "Gone")]
+
+
+def test_brew_reads_installed_cask_apps_from_receipts_including_taps(tmp_path):
+    brew = PLUGINS["brew"]
+    (bin_ := tmp_path / "bin").mkdir()
+    receipts = {"updater": {"source": {"tap": "someone/tap"}, "uninstall_artifacts": [{"app": ["Updater.app"]}, {"binary": ["x"]}]},
+                "foo": {"uninstall_artifacts": [{"app": ["Foo.app", {"target": "Foo Bar.app"}]}]}}
+    for token, receipt in receipts.items():
+        (m := tmp_path / "Caskroom" / token / ".metadata").mkdir(parents=True)
+        (m / "INSTALL_RECEIPT.json").write_text(su.json.dumps(receipt))
+    (tmp_path / "Caskroom" / "old").mkdir()  # no receipt: the cask index answers
+    brew.installed_casks.cache_clear()
+    try:
+        with mock.patch.object(brew.shutil, "which", return_value=str(bin_ / "brew")), \
+             mock.patch.object(brew, "casks", return_value={"token:old": {"apps": ["Old"]}}):
+            assert brew.claims(None) == {"Updater", "Foo Bar", "Old"}
+            assert (brew.cask_app("updater"), brew.cask_app("foo")) == ("Updater", "Foo Bar")
+    finally:
+        brew.installed_casks.cache_clear()
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ Every update source is a plugin in plugins/<name>.py, loaded at runtime:
   SLOW = False            True: check is started first so it isn't the tail of the pool
   APPS = ["zoom.us"]      app bundle names this plugin owns (generic `apps` plugin skips them)
   FALLBACK = False        True: rows only stand in for apps other plugins can't version: a row replaces another
-                          plugin's `unknown` row with the same name and is dropped if another plugin versions it
+                          plugin's `unknown` row for the same app (or name) and is dropped if another plugin versions it
   TOPGRADE_STEPS = []     topgrade steps this plugin covers (the topgrade plugin doesn't list them)
   HELPERS = {"mas": (["brew", "install", "mas"], "App Store app updates")}
   def check(ctx) -> list[Item]          the plugin's rows; may list only outdated items unless ctx.list_all
@@ -63,6 +63,7 @@ import threading
 import time
 import tomllib
 import tty
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -81,7 +82,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Plugins `import renovo`; make that resolve to this module even when run as __main__.
 sys.modules.setdefault("renovo", sys.modules[__name__])
@@ -224,7 +225,7 @@ class Ctx:
     cfg: dict
     mods: list = field(default_factory=list)  # loaded plugins, whose claims() and baseline() hooks are gathered on demand
     list_all: bool = False  # ok rows are shown: plugins that list only outdated items list everything installed
-    wants: Callable = lambda plugin, name: True  # --only/--except/hide: lets a plugin skip unselected items early
+    wants: Callable = lambda plugin, name, *also: True  # --only/--except/hide: lets a plugin skip unselected items early
     _hooks: dict = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -704,12 +705,21 @@ def sparkle_latest(feed):
 @dataclass
 class App:
     path: Path
-    name: str
+    name: str  # the bundle's file name without .app: what skip_apps, APPS and claims() use
     bundle_id: str
     short: str
     build: str
     mas: bool
     feed: str | None
+    title: str = ""  # the name the app gives itself (Info.plist), shown in rows: "Beeper" for Beeper Desktop.app
+
+    def __post_init__(self):
+        self.title = self.title or self.name
+
+
+def clean_name(s):
+    """s without invisible format characters (WhatsApp's name starts with a left-to-right mark), trimmed."""
+    return "".join(c for c in s if unicodedata.category(c) != "Cf").strip()
 
 
 def read_app(p):
@@ -718,8 +728,9 @@ def read_app(p):
         info = plistlib.loads(data)
     except ExpatError:  # Apple's parser tolerates control characters XML forbids (e.g. Logitech's Camera Settings)
         info = plistlib.loads(re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", data))
+    title = clean_name(str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or ""))
     return App(p, p.stem, info.get("CFBundleIdentifier", ""), str(info.get("CFBundleShortVersionString", "")),
-               str(info.get("CFBundleVersion", "")), (p / "Contents/_MASReceipt").is_dir(), info.get("SUFeedURL"))
+               str(info.get("CFBundleVersion", "")), (p / "Contents/_MASReceipt").is_dir(), info.get("SUFeedURL"), title)
 
 
 @once
@@ -759,13 +770,7 @@ def casks():
         for a in c.get("artifacts", []):
             if not isinstance(a, dict):
                 continue
-            # ["Foo.app", {"target": "Foo Bar.app"}] installs Foo.app as "Foo Bar": index the installed name.
-            apps_ = []
-            for n in a.get("app", []):
-                if isinstance(n, str):
-                    apps_.append(Path(n).stem)
-                elif isinstance(n, dict) and n.get("target") and apps_:
-                    apps_[-1] = Path(n["target"]).stem
+            apps_ = artifact_apps(a)
             keys += [f"app:{n}" for n in apps_]
             slim["apps"] += apps_
             slim["manual"] |= any(isinstance(i, dict) and "manual" in i for i in a.get("installer", []))
@@ -775,6 +780,18 @@ def casks():
         for k in keys:
             idx.setdefault(k, slim)
     return idx
+
+
+def artifact_apps(artifact):
+    """Installed app names (no .app) in a cask artifact: ["Foo.app", {"target": "Foo Bar.app"}] installs Foo.app as
+    "Foo Bar", so the target wins."""
+    found = []
+    for n in artifact.get("app", []):
+        if isinstance(n, str):
+            found.append(Path(n).stem)
+        elif isinstance(n, dict) and n.get("target") and found:
+            found[-1] = Path(n["target"]).stem
+    return found
 
 
 def cask_for(app):
@@ -803,7 +820,7 @@ def cask_item(app: App, ctx: Ctx, cask):
 
 def fixed_item(app: App, ctx: Ctx, status, note, latest=None):
     """Item for an app whose status is known without a version check (eol, managed elsewhere)."""
-    return Item(app.name, app.short or app.build, latest, status, note, app=app.name)
+    return Item(app.title, app.short or app.build, latest, status, note, app=app.name)
 
 
 def follows(app: App, ctx: Ctx, parent: App | None, label, fix=None):
@@ -831,7 +848,7 @@ def comparable_version(app: App, latest):
 def app_item(app: App, ctx: Ctx, latest, url=None, sha256=None, note="", apply=None):
     """Item for an installed app given its latest version and download URL. A plugin's baseline() channel (e.g. MDM)
     is the fallback: a newer direct download wins; the channel only when there's no download."""
-    it = Item(app.name, comparable_version(app, latest), latest, note=note, app=app.name)
+    it = Item(app.title, comparable_version(app, latest), latest, note=note, app=app.name)
     label, channel = ctx.baseline(app.name) or (None, None)
     newer = is_newer(latest, it.current)
     if newer is None:
@@ -1226,8 +1243,10 @@ def wants_plugin(plugin, only, exclude):
             and not any(fnmatch(plugin, p) and i is None for p, i in exclude))
 
 
-def wants_item(plugin, name, only, exclude):
-    hit = lambda pats: any(fnmatch(plugin, p) and (i is None or fnmatch(name.lower(), i)) for p, i in pats)
+def wants_item(plugin, name, only, exclude, *also):
+    """Whether --only/--except select the item, by its name or any of `also` (an app's bundle file name)."""
+    names = [n.lower() for n in (name, *also) if n]
+    hit = lambda pats: any(fnmatch(plugin, p) and (i is None or any(fnmatch(n, i) for n in names)) for p, i in pats)
     return (not only or hit(only)) and not hit(exclude)
 
 
@@ -1235,7 +1254,7 @@ def check_plugin(mod, ctx):
     """A plugin's rows: check(ctx), or check_app(app, ctx) for each of its installed, selected APPS (in parallel)."""
     if hasattr(mod, "check"):
         return mod.check(ctx)
-    found = [a for a in map(find_app, mod.APPS) if a and ctx.wants(plugin_name(mod), a.name)]
+    found = [a for a in map(find_app, mod.APPS) if a and ctx.wants(plugin_name(mod), a.title, a.name)]
     if not found:
         return []
     with ThreadPoolExecutor(len(found)) as ex:
@@ -1253,7 +1272,8 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
     for p, _ in only + exclude:
         if not any(fnmatch(n, p) for n in names.values()):
             err_console.print(f"[yellow]no plugin matches {p!r}[/] (plugins: {', '.join(names.values())})")
-    ctx = Ctx(cfg, mods, list_all="ok" in shown, wants=lambda plugin, name: wants_item(plugin, name, only, exclude))
+    wants = lambda plugin, name, *also: wants_item(plugin, name, only, exclude, *also)
+    ctx = Ctx(cfg, mods, list_all="ok" in shown, wants=wants)
     # SLOW plugins go first so they aren't the tail of the pool.
     checks = sorted((m for m in mods if wants_plugin(names[m], only, exclude) and (opt_in or not getattr(m, "OPT_IN", False))),
                     key=lambda m: not getattr(m, "SLOW", False))
@@ -1265,7 +1285,7 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
                 i.plugin = names[m]
                 items.append(i)
     items = merge_fallbacks(items, {names[m] for m in mods if getattr(m, "FALLBACK", False)})
-    items = [i for i in items if wants_item(i.plugin, i.name, only, exclude)]
+    items = [i for i in items if wants_item(i.plugin, i.name, only, exclude, i.app)]
     skip = set(cfg.get("skip_apps", []))
     for i in items:
         if i.app in skip:
@@ -1275,11 +1295,16 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
 
 
 def merge_fallbacks(items, fallback_plugins):
-    """Keep a FALLBACK plugin's row only where no other plugin knows the app's version: it replaces their `unknown`
-    rows of the same name (case-insensitive) and is dropped when one of them has another status."""
-    known = {i.name.lower() for i in items if i.plugin not in fallback_plugins and i.status != "unknown"}
-    filled = {i.name.lower() for i in items if i.plugin in fallback_plugins} - known
-    return [i for i in items if i.name.lower() not in (known if i.plugin in fallback_plugins else filled)]
+    """One row per app. Rows are the same app when they update the same bundle (Item.app), or, without one, share a
+    name (ignoring case). A FALLBACK plugin's row is kept only where no other plugin knows the app's version, and then
+    replaces their `unknown` rows; an `unknown` row also gives way to another plugin's row that versions the same
+    app (a brew cask's, say)."""
+    key = {id(i): ("app", i.app.lower()) if i.app else ("name", i.name.lower()) for i in items}
+    known = {key[id(i)] for i in items if i.plugin not in fallback_plugins and i.status != "unknown"}
+    filled = {key[id(i)] for i in items if i.plugin in fallback_plugins} - known
+    keep = lambda i: (key[id(i)] not in known if i.plugin in fallback_plugins
+                      else i.status != "unknown" or key[id(i)] not in known | filled)
+    return [i for i in items if keep(i)]
 
 
 def offer_helpers():
@@ -1465,7 +1490,7 @@ def cmd_undo(args):
     manifest = json.loads((d / "manifest.json").read_text())
     only, exclude = patterns(args.only), patterns(args.exclude)
     targets = [i for i in manifest["items"] if i.get("result") == "applied" and not i.get("undone")
-               and wants_item(i["plugin"], i["name"], only, exclude)]
+               and wants_item(i["plugin"], i["name"], only, exclude, i.get("app"))]
     undoable = []
     for i in targets:
         if i.get("undo"):
