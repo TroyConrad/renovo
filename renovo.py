@@ -82,7 +82,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 # Plugins `import renovo`; make that resolve to this module even when run as __main__.
 sys.modules.setdefault("renovo", sys.modules[__name__])
@@ -205,7 +205,7 @@ class Item:
     result: str | None = None
     plugin: str = ""
     app: str | None = None  # the app bundle (name without .app) this row updates, for skip_apps and hosting()
-    restart: bool = False  # applying may restart the Mac, so apply runs it last
+    restart: bool = False  # applying restarts the Mac: apply runs these last and clears it on all but the last
     apply: Callable | None = field(default=None, repr=False)
 
     @property
@@ -258,7 +258,9 @@ def as_invoker(argv, env):
         return argv[1:] if os.geteuid() == 0 else argv
     if not SUDO_USER:
         return argv
-    return ["sudo", "-u", SUDO_USER, "-H", "env", *(f"{k}={v}" for k, v in {"PATH": os.environ["PATH"], **env}.items()), *argv]
+    # env values reach the child through sudo's preserved environment, not argv: argv is logged and visible in ps.
+    keep = [f"--preserve-env={','.join(env)}"] if env else []
+    return ["sudo", *keep, "-u", SUDO_USER, "-H", "env", f"PATH={os.environ['PATH']}", *argv]
 
 
 # Slack so a narrowed terminal can't re-wrap the last live frame past what rich erases.
@@ -621,7 +623,7 @@ def bump(current, latest):
     lt, c = pair
     k = next((k for k, (a, b) in enumerate(zip(lt, c)) if a != b), None)
     if k is None:
-        return "patch" if len(lt) > len(c) or revision(latest) > revision(current) else None
+        return "patch" if any(lt[len(c):]) or revision(latest) > revision(current) else None
     return LEVELS[min(k, 2)] if lt[k] > c[k] else None
 
 
@@ -1322,15 +1324,15 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
 
 
 def merge_fallbacks(items, fallback_plugins):
-    """One row per app. Rows are the same app when they update the same bundle (Item.app) or share a name
-    (ignoring case): updater's 1password-cli row is brew's cask row. A FALLBACK plugin's row is kept only where no other plugin knows the app's version, and then
+    """One row per app. Rows are the same app when they update the same bundle (Item.app), or, without one, share a
+    name (ignoring case). A FALLBACK plugin's row is kept only where no other plugin knows the app's version, and then
     replaces their `unknown` rows; an `unknown` row also gives way to another plugin's row that versions the same
     app (a brew cask's, say)."""
-    keys = {id(i): {("name", i.name.lower()), *([("app", i.app.lower())] if i.app else [])} for i in items}
-    known = set().union(*(keys[id(i)] for i in items if i.plugin not in fallback_plugins and i.status != "unknown"))
-    filled = set().union(*(keys[id(i)] for i in items if i.plugin in fallback_plugins)) - known
-    keep = lambda i: (not keys[id(i)] & known if i.plugin in fallback_plugins
-                      else i.status != "unknown" or not keys[id(i)] & (known | filled))
+    key = {id(i): ("app", i.app.lower()) if i.app else ("name", i.name.lower()) for i in items}
+    known = {key[id(i)] for i in items if i.plugin not in fallback_plugins and i.status != "unknown"}
+    filled = {key[id(i)] for i in items if i.plugin in fallback_plugins} - known
+    keep = lambda i: (key[id(i)] not in known if i.plugin in fallback_plugins
+                      else i.status != "unknown" or key[id(i)] not in known | filled)
     return [i for i in items if keep(i)]
 
 
@@ -1471,6 +1473,8 @@ def cmd_apply(args):
     items = check_all(args.only, args.exclude, shown, opt_in=args.os)  # OPT_IN sources aren't even checked without --os
     runs = ACTIONABLE if args.opaque or args.only else {"update"}  # opaque rows only when asked for
     todo = sorted((i for i in items if i.status in runs and i.apply and within(i, level)), key=lambda i: i.restart)
+    for i in [i for i in todo if i.restart][:-1]:
+        i.restart = False  # only the last restarting update restarts; the earlier ones finish with it
     show(items, "Current state", shown, level)
     apply_todo(args, items, todo)
     manual_steps(items, shown, level)

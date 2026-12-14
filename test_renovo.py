@@ -386,6 +386,7 @@ def test_show_counts_everything_but_hides_unselected_rows():
     ("8.0.2 (build 6302)", "10.0.1,6570", "major"),
     ("1.4", "1.17.2", "minor"),  # shared prefix only
     ("26.10.0", "26.10.0.1", "patch"),  # added component
+    ("1.2", "1.2.0", None),  # a trailing zero is the same version
     ("1.17.0_1", "1.17.0_2", "patch"),  # Homebrew revision
     ("1.17.0_2", "1.17.0_1", None),
     ("Build 4200", "4215", None),  # a lone build number
@@ -457,13 +458,15 @@ def test_apply_skips_updates_above_level():
 def test_apply_runs_restarting_updates_last():
     rows = [su.Item("macOS 26", "26.6", "26.7", "update", restart=True, plugin="macos", apply=mock.Mock()),
             su.Item("Safari", "27.0", "27.2", "update", plugin="macos", apply=mock.Mock()),
+            su.Item("Security Response", "1", "2", "update", restart=True, plugin="macos", apply=mock.Mock()),
             su.Item("jq", "1.7", "1.8", "update", plugin="brew", apply=mock.Mock())]
     args = mock.Mock(yes=True, skip_running=None, status=None, level=None, only=None, exclude=None, os=True)
     with mock.patch.object(su, "check_all", return_value=rows), mock.patch.object(su, "config", return_value={}), \
          mock.patch.object(su, "show"), mock.patch.object(su, "hosting", return_value=[]), \
          mock.patch.object(su, "confirm", return_value=False), mock.patch.object(su, "console") as console:
         su.cmd_apply(args)
-    assert any("Will update 3 item(s):[/] Safari, jq, macOS 26" in c[0][0] for c in console.print.call_args_list)
+    assert any("Will update 4 item(s):[/] Safari, jq, macOS 26, Security Response" in c[0][0] for c in console.print.call_args_list)
+    assert [i.name for i in rows if i.restart] == ["Security Response"]  # one restart, after both install
 
 
 def test_check_all_lists_everything_only_when_ok_shown():
@@ -534,7 +537,8 @@ def test_as_invoker_under_sudo():
          mock.patch.dict(su.os.environ, {"PATH": "/p"}):
         assert su.as_invoker(["sudo", "kandji", "library"], {}) == ["kandji", "library"]
         assert su.as_invoker(["brew", "upgrade"], {"X": "1"}) == \
-            ["sudo", "-u", "troy", "-H", "env", "PATH=/p", "X=1", "brew", "upgrade"]
+            ["sudo", "--preserve-env=X", "-u", "troy", "-H", "env", "PATH=/p", "brew", "upgrade"]
+        assert su.as_invoker(["brew", "upgrade"], {}) == ["sudo", "-u", "troy", "-H", "env", "PATH=/p", "brew", "upgrade"]
 
 
 def test_as_invoker_without_sudo():
@@ -1037,11 +1041,6 @@ def test_merge_fallbacks_fills_in_only_where_no_other_plugin_knows_the_version()
                     ("updater", "VNC Viewer"), ("updater", "Only Updater Knows")]
 
 
-def test_merge_fallbacks_matches_by_name_when_only_one_row_has_a_bundle():
-    rows = [su.Item("1password-cli", "2.41.1", "2.43.0", "update", plugin="brew"),
-            su.Item("1password-cli", "2.41.1", "2.43.0", "update", plugin="updater", app="1password-cli")]
-    assert [i.plugin for i in su.merge_fallbacks(rows, {"updater"})] == ["brew"]
-
 
 @pytest.mark.parametrize(("signer", "ok"), [("Hashicorp, Inc. (D38WU7D763)", True), ("Someone Else (ABCDE12345)", False)])
 def test_install_pkg_checks_the_signing_team_id(signer, ok):
@@ -1064,13 +1063,15 @@ def test_results_color_failures_red():
     assert "\x1b[31mfailed: boom" in text and "\x1b[32mapplied" in text
 
 
-def test_updater_rows_skip_formulas_and_set_undo_from_backups(tmp_path):
+def test_updater_rows_skip_brew_formulas_and_casks_and_set_undo_from_backups(tmp_path):
     up = PLUGINS["updater"]
     outdated = su.json.dumps([
         {"name": "VNC Viewer", "bundle_id": "com.realvnc.vncviewer", "current_version": "6.21.1109 (r45988)",
          "latest_version": "8.6.2", "source": "brew-info"},
         {"name": "omp", "bundle_id": "homebrew.formula.omp", "current_version": "19.4.4", "latest_version": "19.4.7",
-         "source": "formula"}])
+         "source": "formula"},
+        {"name": "1password-cli", "bundle_id": "homebrew.cask.1password-cli", "current_version": "2.41.1",
+         "latest_version": "2.43.0", "source": "brew"}])
     cfg = tmp_path / "config.yaml"
     for backups, undo in (("pinned_apps: []\nmax_backups: 2\n", {"argv": ["updater", "rollback", "VNC Viewer"]}),
                           ("max_backups: 0\n", None)):
@@ -1227,6 +1228,19 @@ def test_macos_restart_and_non_os_updates():
     with mock.patch.object(mac, "run") as run:
         rows["Safari"].apply()
     assert run.call_args[0][0][-2:] == ["Safari18.1SonomaAuto-18.1", "--agree-to-license"]
+    rows["macOS 14"].restart = False  # apply clears it when a later update restarts
+    with mock.patch.object(mac, "run") as run:
+        rows["macOS 14"].apply()
+    assert run.call_args[0][0][-1] == "--agree-to-license"
+
+
+def test_macos_lists_the_installed_os_only_without_an_update_for_it():
+    mac = PLUGINS["macos"]
+    for stdout, names in ((SOFTWAREUPDATE, ["macOS 14", "macOS 15"]), ("No new software available.\n", ["macOS 14"])):
+        with mock.patch.object(mac, "out", return_value="14.5"), mock.patch.object(mac, "installed", return_value=""), \
+             mock.patch.object(mac, "run", return_value=SimpleNamespace(stdout=stdout, stderr="")):
+            rows = mac.check(SimpleNamespace(list_all=True))
+        assert [r.name for r in rows if r.name.startswith("macOS")] == names
 
 
 def test_replace_app_ignores_the_applications_link_in_a_disk_image(tmp_path):

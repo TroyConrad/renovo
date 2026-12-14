@@ -1,7 +1,7 @@
 """Apps updated by the `updater` CLI (github.com/lu-zhengda/updater), one row per app it reports outdated.
 
 A FALLBACK source: its rows only fill in for apps the other plugins can't version (status unknown) or don't list.
-Homebrew formulas are left to the brew plugin. Undo uses `updater rollback`, which needs updater's backups on
+Homebrew formulas and casks are left to the brew plugin. Undo uses `updater rollback`, which needs updater's backups on
 (`max_backups` > 0 in ~/.config/updater/config.yaml).
 """
 import json
@@ -22,10 +22,10 @@ def backups_on():
 
 
 def update(bundle_id):
-    p = run(["updater", "update", "--bundle-id", bundle_id])
+    p = run(["updater", "update", "--bundle-id", bundle_id], stream=True)
     stdout = p.stdout or ""
     if p.returncode:  # cobra appends usage text: report only updater's own Error line
-        m = re.search(r"^Error: (.+)$", stdout + (p.stderr or ""), re.MULTILINE)
+        m = re.search(r"^Error: (.+)$", f"{p.stderr or ''}\n{stdout}", re.MULTILINE)
         msg = m.group(1) if m else (p.stderr or stdout).strip()[-300:]
         raise (Skip if "opened app for manual update" in msg else RuntimeError)(f"updater: {msg}")
     if m := re.search(r"Skipping .+? \((.+?)\)", stdout):
@@ -41,7 +41,7 @@ def check(ctx):
     installed = {a.bundle_id: a for a in apps() if a.bundle_id}
     rows = []
     for r in json.loads(out(["updater", "outdated", "--json"]) or "[]"):
-        if r.get("source") == "formula":
+        if r.get("source") in ("formula", "brew"):  # the brew plugin lists every outdated formula and cask
             continue
         # The installed bundle, when there is one, so the row matches the other plugins' rows for the same app.
         app = installed.get(r["bundle_id"])

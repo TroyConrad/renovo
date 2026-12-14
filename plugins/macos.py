@@ -45,7 +45,7 @@ def major(version):
 def check(ctx):
     cur = out(["sw_vers", "-productVersion"])
     p = run(["softwareupdate", "-l"])
-    items = [Item(f"macOS {major(cur)}", cur, cur)] if ctx.list_all else []
+    items = []
     for label, title, ver, action in updates(p.stdout + p.stderr):
         restart = action == "restart"
         # Only macOS itself compares with sw_vers; Safari and the like carry their own versions.
@@ -56,7 +56,11 @@ def check(ctx):
             note = ("restart; " if restart else "") + "install from System Settings"
             items.append(Item(name, current, ver, "update", note))  # no apply: shown as manual
             continue
-        argv = ["sudo", "softwareupdate", "-i", label, "--agree-to-license", *(["-R"] if restart else [])]
-        items.append(Item(name, current, ver, "update", "restart" if restart else "", restart=restart,
-                          apply=lambda argv=argv: run(argv, check=True, stream=True)))
+        it = Item(name, current, ver, "update", "restart" if restart else "", restart=restart)
+        # apply clears restart on all but the last restarting update, so one -R restarts after every install
+        it.apply = lambda it=it, label=label: run(["sudo", "softwareupdate", "-i", label, "--agree-to-license",
+                                                   *(["-R"] if it.restart else [])], check=True, stream=True)
+        items.append(it)
+    if ctx.list_all and all(i.name != f"macOS {major(cur)}" for i in items):
+        items.insert(0, Item(f"macOS {major(cur)}", cur, cur))
     return items

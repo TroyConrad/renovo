@@ -461,14 +461,14 @@ The core offers plugins the following services, so vendor logic stays small:
 | `uv` | uv-managed tools | Undoable; outdated-only |
 | `bun`, `claude_code` | Respective self-managed tools | Undoable |
 | `binaries` | Ad-hoc `[[binary]]` config entries | Undoable when an install template is given |
-| `kubernetes`, `acli`, `aws`, `vagrant`, `ffmpeg` | Vendor CLIs outside package managers | kubectl (sha256-checked) and acli installed as standalone binaries and undoable; aws and ffmpeg report-only; vagrant applies via signed vendor pkg |
+| `kubernetes`, `acli`, `aws`, `vagrant`, `ffmpeg` | Vendor CLIs outside package managers | kubectl (sha256-checked) and acli installed as standalone binaries and undoable; aws and ffmpeg `manual`; vagrant applies via signed vendor pkg |
 | `apps` | Generic `/Applications` checker | Cask catalog (with a token mapping for apps it can't match, e.g. Malwarebytes and Logitech Camera Settings), then Sparkle |
 | `beyond_compare` | Scooter Software | Each major version checked within its own line |
 | `teleport` | Teleport `tsh`/`tctl` | Pinned to installed major; flags newer majors; one package updates both |
 | `topgrade` | One row per topgrade step active on this Mac, found by dry-running each step alone (in parallel) and cached in `cache/topgrade-steps.json` until topgrade's binary, `~/.config/topgrade.toml` or the covered steps change, or for 24 hours | No versions: light steps are `update` rows applied with `topgrade --only STEP --yes` on every apply; `topgrade_heavy` steps are `opaque`. Steps another plugin declares it covers (e.g. system, mas, brew_formula, brew_cask, claude_code, node, uv, bun) are never listed; microsoft_office is never even probed, because it ignores `--dry-run` and runs Microsoft AutoUpdate for real. No undo |
 | `updater` | Apps the `updater` CLI reports outdated (`updater outdated --json`) | Fallback plugin; Homebrew formulas left to `brew`; applies one app at a time with `updater update --bundle-id` (majors included; `--level` gates them); undo via `updater rollback` only when updater's `max_backups` > 0 |
-| `zoom`, `dynalist`, `filezilla`, `pingplace` | Vendor-specific latest-version sources | Some report-only (no stable download, or unsigned builds) |
-| `backblaze` | Backblaze backup client and its bundled restore app | Client reported against the `backblaze` cask (manual installer, report-only; the client updates itself). The restore app is `managed`, or `manual` (rerun Backblaze's installer) when its version differs from the client's. The standalone `backblaze-restore` cask is a separate product and is never applied to it |
+| `zoom`, `dynalist`, `filezilla`, `pingplace` | Vendor-specific latest-version sources | Some `manual` (no stable download, or unsigned builds) |
+| `backblaze` | Backblaze backup client and its bundled restore app | Client reported against the `backblaze` cask (manual installer, so `manual`; the client updates itself). The restore app is `managed`, or `manual` (rerun Backblaze's installer) when its version differs from the client's. The standalone `backblaze-restore` cask is a separate product and is never applied to it |
 | `google_drive_shortcuts` | Google Docs/Sheets/Slides launchers | `managed` by Google Drive |
 | `iru_self_service` | MDM Self Service app | `managed` by the MDM agent |
 | `webex`, `nvalt`, `sequel_pro` | Discontinued products | `eol` with successor |
