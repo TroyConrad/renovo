@@ -454,6 +454,18 @@ def test_apply_skips_updates_above_level():
     assert "Will update 1 item(s):[/] b" in console.print.call_args[0][0]
 
 
+def test_apply_runs_restarting_updates_last():
+    rows = [su.Item("macOS 26", "26.6", "26.7", "update", restart=True, plugin="macos", apply=mock.Mock()),
+            su.Item("Safari", "27.0", "27.2", "update", plugin="macos", apply=mock.Mock()),
+            su.Item("jq", "1.7", "1.8", "update", plugin="brew", apply=mock.Mock())]
+    args = mock.Mock(yes=True, skip_running=None, status=None, level=None, only=None, exclude=None, os=True)
+    with mock.patch.object(su, "check_all", return_value=rows), mock.patch.object(su, "config", return_value={}), \
+         mock.patch.object(su, "show"), mock.patch.object(su, "hosting", return_value=[]), \
+         mock.patch.object(su, "confirm", return_value=False), mock.patch.object(su, "console") as console:
+        su.cmd_apply(args)
+    assert any("Will update 3 item(s):[/] Safari, jq, macOS 26" in c[0][0] for c in console.print.call_args_list)
+
+
 def test_check_all_lists_everything_only_when_ok_shown():
     seen = []
     plugin = fake_plugin("p", lambda ctx: seen.append(ctx.list_all) or [])
@@ -1163,7 +1175,7 @@ def test_macos_restart_and_non_os_updates():
         "macOS 15": ("14.5", "15.2", "restart; install from System Settings", False),
         "Safari": ("17.6", "18.1", "", True),
         "Command Line Tools for Xcode": ("15.3.0.0.1.1708646388", "16.0", "", True)}
-    assert rows["Safari"].level == "major"
+    assert rows["Safari"].level == "major" and [n for n, r in rows.items() if r.restart] == ["macOS 14"]
     with mock.patch.object(mac, "run") as run:
         rows["macOS 14"].apply()
     assert run.call_args[0][0][-3:] == ["macOS Sonoma 14.6-23G80", "--agree-to-license", "-R"]

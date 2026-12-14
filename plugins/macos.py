@@ -53,6 +53,6 @@ def check(ctx):
             items.append(Item(name, current, ver, "update", note))  # no apply: shown as manual
             continue
         argv = ["sudo", "softwareupdate", "-i", label, "--agree-to-license", *(["-R"] if restart else [])]
-        items.append(Item(name, current, ver, "update", "restart" if restart else "",
+        items.append(Item(name, current, ver, "update", "restart" if restart else "", restart=restart,
                           apply=lambda argv=argv: run(argv, check=True, stream=True)))
     return items

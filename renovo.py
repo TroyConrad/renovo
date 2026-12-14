@@ -205,6 +205,7 @@ class Item:
     result: str | None = None
     plugin: str = ""
     app: str | None = None  # the app bundle (name without .app) this row updates, for skip_apps and hosting()
+    restart: bool = False  # applying may restart the Mac, so apply runs it last
     apply: Callable | None = field(default=None, repr=False)
 
     @property
@@ -1454,7 +1455,7 @@ def cmd_apply(args):
     shown, level = statuses(args.status), limit(args.level)
     items = check_all(args.only, args.exclude, shown, opt_in=args.os)  # OPT_IN sources aren't even checked without --os
     runs = ACTIONABLE if args.opaque or args.only else {"update"}  # opaque rows only when asked for
-    todo = [i for i in items if i.status in runs and i.apply and within(i, level)]
+    todo = sorted((i for i in items if i.status in runs and i.apply and within(i, level)), key=lambda i: i.restart)
     show(items, "Current state", shown, level)
     apply_todo(args, items, todo)
     manual_steps(items, shown, level)
