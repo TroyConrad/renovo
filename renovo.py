@@ -199,7 +199,7 @@ class Item:
     name: str
     current: str | None = None
     latest: str | None = None
-    status: str = "ok"  # ok | update | opaque (may update; applied only via --only or --opaque) | unknown | managed | pinned | eol | error
+    status: str = "ok"  # ok | update | manual (an update with no apply; the note says how) | opaque (may update; applied only via --only or --opaque) | unknown | managed | pinned | eol | error
     note: str = ""
     undo: dict | None = None
     result: str | None = None
@@ -210,8 +210,8 @@ class Item:
     @property
     def level(self):
         """An update's size: major | minor | patch, or "?" when the versions can't be sized (always for opaque rows);
-        None unless the status is update or opaque."""
-        return (bump(self.current, self.latest) or "?") if self.status in ACTIONABLE else None
+        None unless the status is update, manual or opaque."""
+        return (bump(self.current, self.latest) or "?") if self.status in SIZED else None
 
     def to_json(self):
         d = asdict(self)
@@ -1300,6 +1300,8 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
     for i in items:
         if i.app in skip:
             i.status, i.latest, i.note, i.apply, i.undo = "managed", None, "skipped (config)", None, None
+        elif i.status == "update" and not i.apply:
+            i.status = "manual"
     rank = {names[m]: getattr(m, "ORDER", 50) for m in mods}
     return sorted(items, key=lambda i: (rank.get(i.plugin, 50), i.plugin, i.name.lower()))
 
@@ -1335,7 +1337,8 @@ def offer_helpers():
 # ---------- output ----------
 
 ACTIONABLE = {"update", "opaque"}  # statuses apply can act on (opaque only when asked for)
-STYLE = {"ok": "green", "update": "bold yellow", "opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
+SIZED = ACTIONABLE | {"manual"}  # statuses with an update size (Level column, --level)
+STYLE = {"ok": "green", "update": "bold yellow", "manual": "yellow","opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
          "eol": "dark_orange", "error": "red"}
 STATUSES = [*STYLE, "all"]  # valid --status / config `status` values
 LEVEL_STYLE = {"major": "dark_orange", "minor": "yellow", "patch": "green", "?": "dim"}
@@ -1366,7 +1369,7 @@ def limit(selected):
 
 def within(item, level):
     """False for an update larger than `level`; an unsized update ("?") counts as major."""
-    return item.status not in ACTIONABLE or LEVELS.index(level) <= (LEVELS.index(item.level) if item.level in LEVELS else 0)
+    return item.status not in SIZED or LEVELS.index(level) <= (LEVELS.index(item.level) if item.level in LEVELS else 0)
 
 
 def show(items, title, shown=None, level="major"):
@@ -1388,6 +1391,14 @@ def show(items, title, shown=None, level="major"):
         console.print(f"[dim]{sum(i.status not in shown for i in items)} {'/'.join(hidden)} row(s) hidden — `--status all` to show[/]")
     if over:
         console.print(f"[dim]{over} update(s) larger than {level} hidden — `--level major` to show[/]")
+
+
+def manual_steps(items, shown, level):
+    """How to install the shown updates renovo can't apply itself; printed last in check and apply."""
+    if todo := [i for i in items if i.status == "manual" and "manual" in shown and within(i, level)]:
+        console.print(f"\n[bold]{len(todo)} update(s) to install manually:[/]")
+        for i in todo:
+            console.print(f"  {i.plugin}: {i.name} {i.current or '?'} → {i.latest} — {i.note}")
 
 
 # ---------- apply / undo ----------
@@ -1437,7 +1448,7 @@ def write_manifest(d: Path, items):
 
 
 def cmd_apply(args):
-    global LOG, SKIP_RUNNING
+    global SKIP_RUNNING
     need_tty(args, "apply")
     SKIP_RUNNING = config().get("skip_running", False) if args.skip_running is None else args.skip_running
     shown, level = statuses(args.status), limit(args.level)
@@ -1445,6 +1456,13 @@ def cmd_apply(args):
     runs = ACTIONABLE if args.opaque or args.only else {"update"}  # opaque rows only when asked for
     todo = [i for i in items if i.status in runs and i.apply and within(i, level)]
     show(items, "Current state", shown, level)
+    apply_todo(args, items, todo)
+    manual_steps(items, shown, level)
+
+
+def apply_todo(args, items, todo):
+    """Confirm and apply todo, snapshotting first so the run can be undone."""
+    global LOG
     for i, app in hosting(todo):
         i.result = f"skipped: renovo is running inside {app}; update it from another terminal"
         console.print(fit(Text.assemble(("✗ ", "red"), f"{i.plugin}: {i.name} {i.current} → {i.latest}  ", (i.result, "red"))))
@@ -1586,6 +1604,7 @@ def main():
             print(json.dumps([i.to_json() for i in items if i.status in shown and within(i, level)], indent=2))
         else:
             show(items, "renovo check", shown, level)
+            manual_steps(items, shown, level)
     else:
         {"apply": cmd_apply, "undo": cmd_undo, "snapshots": cmd_snapshots}[args.cmd](args)
 

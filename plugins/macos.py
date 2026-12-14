@@ -7,6 +7,7 @@ ORDER = 90
 OPT_IN = True
 SLOW = True
 TOPGRADE_STEPS = ["system"]
+CLT_PKG = "com.apple.pkg.CLTools_Executables"
 
 
 def claims(ctx):
@@ -24,19 +25,34 @@ def updates(text):
     return found
 
 
+def installed(name):
+    """The installed version of a non-OS update (Safari, Command Line Tools), or "" when not found."""
+    if name.startswith("Command Line Tools"):
+        m = re.search(r"^version: (\S+)", out(["pkgutil", "--pkg-info", CLT_PKG]), re.MULTILINE)
+        return m.group(1) if m else ""
+    app = next((a for a in apps() if a.title == name and a.bundle_id.startswith("com.apple.")), None)
+    return app.short if app else ""
+
+
+def major(version):
+    return version.split(".")[0]
+
+
 def check(ctx):
     cur = out(["sw_vers", "-productVersion"])
     p = run(["softwareupdate", "-l"])
-    items = [Item("macOS", cur, cur)] if ctx.list_all else []
+    items = [Item(f"macOS {major(cur)}", cur, cur)] if ctx.list_all else []
     for label, title, ver, action in updates(p.stdout + p.stderr):
         restart = action == "restart"
-        # Safari, Command Line Tools and the like carry their own versions: only macOS itself compares with sw_vers.
+        # Only macOS itself compares with sw_vers; Safari and the like carry their own versions.
         is_os = title.startswith("macOS") or label.startswith("macOS")
-        installed = cur if is_os else ""
-        if is_os and ver.split(".")[0] != cur.split(".")[0]:
-            items.append(Item(label, installed, ver, "update", f"{title}: major upgrade, install from System Settings"))
+        name = f"macOS {major(ver)}" if is_os else re.sub(r"\s+[\d.]+$", "", title)  # versions only in Current/Latest
+        current = cur if is_os else installed(name)
+        if is_os and major(ver) != major(cur):
+            note = "; ".join([*(["restart"] if restart else []), "install from System Settings"])
+            items.append(Item(name, current, ver, "update", note))  # no apply: shown as manual
             continue
         argv = ["sudo", "softwareupdate", "-i", label, "--agree-to-license", *(["-R"] if restart else [])]
-        items.append(Item(label, installed, ver, "update", f"{title}{' (restart)' if restart else ''}",
+        items.append(Item(name, current, ver, "update", "restart" if restart else "",
                           apply=lambda argv=argv: run(argv, check=True, stream=True)))
     return items

@@ -161,6 +161,25 @@ def test_skip_apps_makes_any_plugins_app_row_managed():
     assert got == {"Xcode": ("managed", False), "iterm2": ("managed", False), "jq": ("update", True)}
 
 
+def test_updates_without_apply_are_manual_and_listed_last():
+    rows = [su.Item("Zoom", "6.0", "6.1", "update", "update in-app"),
+            su.Item("macOS 27", "26.6", "27.2", "update", "restart; install from System Settings"),
+            su.Item("jq", "1.7", "1.8", "update", apply=mock.Mock())]
+    with mock.patch.object(su, "load_plugins", return_value=([fake_plugin("p", rows)], [])), \
+         mock.patch.object(su, "config", return_value={}):
+        items = su.check_all()
+    assert {i.name: (i.status, i.level) for i in items} == {
+        "Zoom": ("manual", "minor"), "macOS 27": ("manual", "major"), "jq": ("update", "minor")}
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=200)):
+        su.manual_steps(items, su.statuses(None), "minor")
+    text = out.getvalue()
+    assert "1 update(s) to install manually" in text and "p: Zoom 6.0 → 6.1 — update in-app" in text
+    assert "macOS 27" not in text  # larger than --level minor
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=200)):
+        su.manual_steps(items, {"update"}, "major")
+    assert out.getvalue() == ""
+
+
 def test_brew_undo_removes_new_keg_and_pins(tmp_path):
     cellar = tmp_path / "foo"
     (cellar / "1.0").mkdir(parents=True)
@@ -1133,20 +1152,24 @@ Software Update found the following new or updated software:
 
 def test_macos_restart_and_non_os_updates():
     mac = PLUGINS["macos"]
-    with mock.patch.object(mac, "out", return_value="14.5"), \
+    safari = su.App(Path("/Applications/Safari.app"), "Safari", "com.apple.Safari", "17.6", "19618", False, None)
+    outs = {"sw_vers": "14.5", "pkgutil": "package-id: x\nversion: 15.3.0.0.1.1708646388\n"}
+    with mock.patch.object(mac, "out", side_effect=lambda argv: outs[argv[0]]), \
+         mock.patch.object(mac, "apps", return_value=[safari]), \
          mock.patch.object(mac, "run", return_value=SimpleNamespace(stdout=SOFTWAREUPDATE, stderr="")):
         rows = {r.name: r for r in mac.check(SimpleNamespace(list_all=False))}
-    minor, major = rows["macOS Sonoma 14.6-23G80"], rows["macOS Sequoia 15.2-24C101"]
-    assert (minor.current, minor.note, bool(minor.apply)) == ("14.5", "macOS Sonoma 14.6 (restart)", True)
-    assert major.apply is None and "major upgrade" in major.note
-    for label in ("Safari18.1SonomaAuto-18.1", "Command Line Tools for Xcode-16.0"):
-        assert rows[label].apply and rows[label].current == "" and "major" not in rows[label].note
+    assert {n: (r.current, r.latest, r.note, bool(r.apply)) for n, r in rows.items()} == {
+        "macOS 14": ("14.5", "14.6", "restart", True),
+        "macOS 15": ("14.5", "15.2", "restart; install from System Settings", False),
+        "Safari": ("17.6", "18.1", "", True),
+        "Command Line Tools for Xcode": ("15.3.0.0.1.1708646388", "16.0", "", True)}
+    assert rows["Safari"].level == "major"
     with mock.patch.object(mac, "run") as run:
-        minor.apply()
-    assert run.call_args[0][0][-1] == "-R"
+        rows["macOS 14"].apply()
+    assert run.call_args[0][0][-3:] == ["macOS Sonoma 14.6-23G80", "--agree-to-license", "-R"]
     with mock.patch.object(mac, "run") as run:
-        rows["Safari18.1SonomaAuto-18.1"].apply()
-    assert "-R" not in run.call_args[0][0]
+        rows["Safari"].apply()
+    assert run.call_args[0][0][-2:] == ["Safari18.1SonomaAuto-18.1", "--agree-to-license"]
 
 
 def test_replace_app_ignores_the_applications_link_in_a_disk_image(tmp_path):
