@@ -670,10 +670,13 @@ def http_text(url, **kw):
 
 
 @once
+def github_token():
+    """The gh CLI's token, or "": the unauthenticated API allows 60 requests/hour per IP, shared by every tool."""
+    return (shutil.which("gh") and out(["gh", "auth", "token"])) or ""
+
+
 def github_headers():
-    """Authenticate with the gh CLI's token when available: unauthenticated API allows 60 requests/hour."""
-    token = shutil.which("gh") and out(["gh", "auth", "token"])
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return {"Authorization": f"Bearer {token}"} if (token := github_token()) else {}
 
 
 def github_latest(repo):

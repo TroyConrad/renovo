@@ -1377,3 +1377,11 @@ def test_brew_reads_installed_cask_apps_from_receipts_including_taps(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize(("token", "env"), [("gho_x", {"GITHUB_TOKEN": "gho_x"}), ("", None)])
+def test_bun_upgrade_passes_the_gh_token(token, env):
+    bun = PLUGINS["bun"]
+    with mock.patch.object(bun, "github_token", return_value=token), mock.patch.object(bun, "run") as run:
+        bun.upgrade()
+    assert run.call_args.kwargs["env"] == env
