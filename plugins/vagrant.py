@@ -24,7 +24,7 @@ def install(version):
     if not want:
         raise RuntimeError(f"no {name} in vagrant_{version}_SHA256SUMS")
     with kept_download(base + name, "vagrant", want) as (f, _), mounted(f) as mnt:
-        install_pkg(next(mnt.glob("*.pkg")), signer="HashiCorp")
+        install_pkg(next(mnt.glob("*.pkg")), team="D38WU7D763")  # HashiCorp
 
 
 def check(ctx):

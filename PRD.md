@@ -162,6 +162,7 @@ Counts cover every item checked, after `--only`/`--except` and config `hide` but
 |---|---|---|
 | `ok` | Up to date | green |
 | `update` | Newer version available | bold yellow |
+| `manual` | Newer version available, but renovo can't apply it; the note says how, and check and apply end by listing these | yellow |
 | `opaque` | May have updates, but the source can't say which (heavy topgrade steps); applied only via `--only` or `--opaque` | blue |
 | `unknown` | No reliable version source, or versions can't be compared | dim |
 | `managed` | Updated by another mechanism (MDM, parent app, config skip) | cyan |
@@ -253,8 +254,8 @@ For the generic apps plugin, the version oracle is, in order:
 
 1. The public Homebrew cask catalog, matched by bundle name, then bundle identifier, then display name. Cached for six hours.
    - The bundle name is matched against the name the cask *installs* the app under. A cask that renames its app (`BackblazeRestore.app` installed as `Backblaze Restore.app`) is indexed under the new name, so it doesn't claim a different app that happens to share the source name.
-   - A cask that provides only a manual vendor installer (e.g. `Backblaze Installer.app`) has no bundle to swap in. Its row is report-only (`update`, "vendor installer; update in-app"), so renovo doesn't download an image it can't use.
-   - With config `skip_auto_updating`, apps whose cask is marked as self-updating are also report-only.
+   - A cask that provides only a manual vendor installer (e.g. `Backblaze Installer.app`) has no bundle to swap in. Its row is `manual` ("vendor installer; update in-app"), so renovo doesn't download an image it can't use.
+   - With config `skip_auto_updating`, apps whose cask is marked as self-updating are also `manual`.
 2. The app's own Sparkle update feed. Beta-channel entries are ignored, and non-standard feed namespaces are tolerated.
 3. Otherwise, `unknown` with the reason.
 
@@ -274,7 +275,7 @@ Apps listed in `skip_apps` are reported as `managed` ("skipped (config)"), with 
 
 - Available updates are listed with their title and whether they require a restart.
 - Minor updates within the installed major version are applicable, but only with `--os`.
-- Major-version upgrades are report-only ("install from System Settings").
+- Major-version upgrades are `manual` ("install from System Settings").
 
 ## 6. Applying updates
 
@@ -304,7 +305,7 @@ When an app is updated from a direct download:
   - The new bundle must pass deep code-signature verification.
   - It must be signed by the same developer team as the installed app.
   - Unsigned downloads are rejected.
-- Installer packages must carry an Apple-issued signature, and may additionally be required to name a specific vendor signer.
+- Installer packages must carry an Apple-issued signature, and may additionally be required to come from a specific Developer ID team (team ID, not name).
 - If the app is running and `skip_running` is on (config or `--skip-running`), the item is skipped at once without asking the app to quit. Homebrew cask and App Store updates are not affected.
 - Otherwise the running app is asked to quit without waiting on its reply, then given up to `quit_timeout` (default five minutes) to exit. An app still running after that — e.g. stuck on a save dialog — is skipped, and the run moves on to the next item. In a terminal, pressing `S` during the wait skips it immediately. The old bundle is moved aside, the new one copied in, and the old one restored if the copy fails. `S` can't interrupt this swap (§6.2).
 - The app is relaunched if it was running: the new version, or the old one if the item was skipped or the copy failed.
@@ -452,7 +453,7 @@ The core offers plugins the following services, so vendor logic stays small:
 
 | Plugin | Source | Notes |
 |---|---|---|
-| `macos` | OS software updates | Opt-in; major upgrades report-only; outdated-only |
+| `macos` | OS software updates | Opt-in; major upgrades `manual`; restarting updates applied last; outdated-only |
 | `mas` | Mac App Store | Requires `mas`; not undoable |
 | `kandji` | Iru/Kandji MDM | `sudo` only; offers its library as the baseline channel for app rows |
 | `brew` | Homebrew formulae and casks | Formula undo via retained old versions; outdated-only |
@@ -460,14 +461,14 @@ The core offers plugins the following services, so vendor logic stays small:
 | `uv` | uv-managed tools | Undoable; outdated-only |
 | `bun`, `claude_code` | Respective self-managed tools | Undoable |
 | `binaries` | Ad-hoc `[[binary]]` config entries | Undoable when an install template is given |
-| `kubernetes`, `acli`, `aws`, `vagrant`, `ffmpeg` | Vendor CLIs outside package managers | kubectl (sha256-checked) and acli installed as standalone binaries and undoable; aws and ffmpeg report-only; vagrant applies via signed vendor pkg |
+| `kubernetes`, `acli`, `aws`, `vagrant`, `ffmpeg` | Vendor CLIs outside package managers | kubectl (sha256-checked) and acli installed as standalone binaries and undoable; aws and ffmpeg `manual`; vagrant applies via signed vendor pkg |
 | `apps` | Generic `/Applications` checker | Cask catalog (with a token mapping for apps it can't match, e.g. Malwarebytes and Logitech Camera Settings), then Sparkle |
 | `beyond_compare` | Scooter Software | Each major version checked within its own line |
 | `teleport` | Teleport `tsh`/`tctl` | Pinned to installed major; flags newer majors; one package updates both |
 | `topgrade` | One row per topgrade step active on this Mac, found by dry-running each step alone (in parallel) and cached in `cache/topgrade-steps.json` until topgrade's binary, `~/.config/topgrade.toml` or the covered steps change, or for 24 hours | No versions: light steps are `update` rows applied with `topgrade --only STEP --yes` on every apply; `topgrade_heavy` steps are `opaque`. Steps another plugin declares it covers (e.g. system, mas, brew_formula, brew_cask, claude_code, node, uv, bun) are never listed; microsoft_office is never even probed, because it ignores `--dry-run` and runs Microsoft AutoUpdate for real. No undo |
 | `updater` | Apps the `updater` CLI reports outdated (`updater outdated --json`) | Fallback plugin; Homebrew formulas left to `brew`; applies one app at a time with `updater update --bundle-id` (majors included; `--level` gates them); undo via `updater rollback` only when updater's `max_backups` > 0 |
-| `zoom`, `dynalist`, `filezilla`, `pingplace` | Vendor-specific latest-version sources | Some report-only (no stable download, or unsigned builds) |
-| `backblaze` | Backblaze backup client and its bundled restore app | Client reported against the `backblaze` cask (manual installer, report-only; the client updates itself). The restore app is `managed`, or an `update` (rerun Backblaze's installer) when its version differs from the client's. The standalone `backblaze-restore` cask is a separate product and is never applied to it |
+| `zoom`, `dynalist`, `filezilla`, `pingplace` | Vendor-specific latest-version sources | Some `manual` (no stable download, or unsigned builds) |
+| `backblaze` | Backblaze backup client and its bundled restore app | Client reported against the `backblaze` cask (manual installer, so `manual`; the client updates itself). The restore app is `managed`, or `manual` (rerun Backblaze's installer) when its version differs from the client's. The standalone `backblaze-restore` cask is a separate product and is never applied to it |
 | `google_drive_shortcuts` | Google Docs/Sheets/Slides launchers | `managed` by Google Drive |
 | `iru_self_service` | MDM Self Service app | `managed` by the MDM agent |
 | `webex`, `nvalt`, `sequel_pro` | Discontinued products | `eol` with successor |

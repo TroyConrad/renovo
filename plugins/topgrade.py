@@ -23,6 +23,8 @@ SLOW = True
 NEVER_PROBE = {"microsoft_office"}
 HEAVY = ["containers", "ollama"]
 QUIET = ["--no-ask-retry", "--notify-end", "never"]
+# topgrade asks to confirm its post-upgrade breaking-changes notice on /dev/tty, even under --dry-run.
+ENV = {"TOPGRADE_SKIP_BRKC_NOTIFY": "true"}
 STEPS_CACHE = CACHE / "topgrade-steps.json"
 STEPS_MAX_AGE = 24 * 3600
 STEPS_FORMAT = 2  # part of the cache key: bump when title() changes, so steps found the old way are probed again
@@ -35,7 +37,7 @@ def covered():
 
 def title(step):
     """The step's section title if a dry run of it alone does anything, else None."""
-    text = Text.from_ansi(out(["topgrade", "--dry-run", *QUIET, "--only", step])).plain
+    text = Text.from_ansi(out(["topgrade", "--dry-run", *QUIET, "--only", step], env=ENV)).plain
     # After a major upgrade topgrade heads every run with a "Topgrade vN Breaking Changes" section: not the step's.
     heads = (h for h in re.findall(r"^―― [\d:]+ - (.+?) ――$", text, re.MULTILINE) if not h.endswith("Breaking Changes"))
     head = next(heads, None)
@@ -70,5 +72,5 @@ def check(ctx):
         return []
     heavy = set(ctx.cfg.get("topgrade_heavy", HEAVY))
     return [Item(step, status="opaque" if step in heavy else "update", note=f"{name}; topgrade --only {step}",
-                 apply=lambda step=step: run(["topgrade", *QUIET, "--only", step, "--yes"], check=True))
+                 apply=lambda step=step: run(["topgrade", *QUIET, "--only", step, "--yes"], check=True, env=ENV))
             for step, name in active_steps(binary)]

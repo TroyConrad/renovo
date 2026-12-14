@@ -161,6 +161,25 @@ def test_skip_apps_makes_any_plugins_app_row_managed():
     assert got == {"Xcode": ("managed", False), "iterm2": ("managed", False), "jq": ("update", True)}
 
 
+def test_updates_without_apply_are_manual_and_listed_last():
+    rows = [su.Item("Zoom", "6.0", "6.1", "update", "update in-app"),
+            su.Item("macOS 27", "26.6", "27.2", "update", "restart; install from System Settings"),
+            su.Item("jq", "1.7", "1.8", "update", apply=mock.Mock())]
+    with mock.patch.object(su, "load_plugins", return_value=([fake_plugin("p", rows)], [])), \
+         mock.patch.object(su, "config", return_value={}):
+        items = su.check_all()
+    assert {i.name: (i.status, i.level) for i in items} == {
+        "Zoom": ("manual", "minor"), "macOS 27": ("manual", "major"), "jq": ("update", "minor")}
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=200)):
+        su.manual_steps(items, su.statuses(None), "minor")
+    text = out.getvalue()
+    assert "1 update(s) to install manually" in text and "p: Zoom 6.0 → 6.1 — update in-app" in text
+    assert "macOS 27" not in text  # larger than --level minor
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=200)):
+        su.manual_steps(items, {"update"}, "major")
+    assert out.getvalue() == ""
+
+
 def test_brew_undo_removes_new_keg_and_pins(tmp_path):
     cellar = tmp_path / "foo"
     (cellar / "1.0").mkdir(parents=True)
@@ -366,6 +385,10 @@ def test_show_counts_everything_but_hides_unselected_rows():
     ("7.2.2.88465", "7.2.2.88470", "patch"),
     ("8.0.2 (build 6302)", "10.0.1,6570", "major"),
     ("1.4", "1.17.2", "minor"),  # shared prefix only
+    ("26.10.0", "26.10.0.1", "patch"),  # added component
+    ("1.2", "1.2.0", None),  # a trailing zero is the same version
+    ("1.17.0_1", "1.17.0_2", "patch"),  # Homebrew revision
+    ("1.17.0_2", "1.17.0_1", None),
     ("Build 4200", "4215", None),  # a lone build number
     ("2024.10.1", "2024.11.0", None),  # date-like
     ("1.8.0", "1.7.1", None),
@@ -430,6 +453,20 @@ def test_apply_skips_updates_above_level():
          mock.patch.object(su, "confirm", return_value=False), mock.patch.object(su, "console") as console:
         su.cmd_apply(args)
     assert "Will update 1 item(s):[/] b" in console.print.call_args[0][0]
+
+
+def test_apply_runs_restarting_updates_last():
+    rows = [su.Item("macOS 26", "26.6", "26.7", "update", restart=True, plugin="macos", apply=mock.Mock()),
+            su.Item("Safari", "27.0", "27.2", "update", plugin="macos", apply=mock.Mock()),
+            su.Item("Security Response", "1", "2", "update", restart=True, plugin="macos", apply=mock.Mock()),
+            su.Item("jq", "1.7", "1.8", "update", plugin="brew", apply=mock.Mock())]
+    args = mock.Mock(yes=True, skip_running=None, status=None, level=None, only=None, exclude=None, os=True)
+    with mock.patch.object(su, "check_all", return_value=rows), mock.patch.object(su, "config", return_value={}), \
+         mock.patch.object(su, "show"), mock.patch.object(su, "hosting", return_value=[]), \
+         mock.patch.object(su, "confirm", return_value=False), mock.patch.object(su, "console") as console:
+        su.cmd_apply(args)
+    assert any("Will update 4 item(s):[/] Safari, jq, macOS 26, Security Response" in c[0][0] for c in console.print.call_args_list)
+    assert [i.name for i in rows if i.restart] == ["Security Response"]  # one restart, after both install
 
 
 def test_check_all_lists_everything_only_when_ok_shown():
@@ -500,7 +537,8 @@ def test_as_invoker_under_sudo():
          mock.patch.dict(su.os.environ, {"PATH": "/p"}):
         assert su.as_invoker(["sudo", "kandji", "library"], {}) == ["kandji", "library"]
         assert su.as_invoker(["brew", "upgrade"], {"X": "1"}) == \
-            ["sudo", "-u", "troy", "-H", "env", "PATH=/p", "X=1", "brew", "upgrade"]
+            ["sudo", "--preserve-env=X", "-u", "troy", "-H", "env", "PATH=/p", "brew", "upgrade"]
+        assert su.as_invoker(["brew", "upgrade"], {}) == ["sudo", "-u", "troy", "-H", "env", "PATH=/p", "brew", "upgrade"]
 
 
 def test_as_invoker_without_sudo():
@@ -774,12 +812,15 @@ def test_replace_app_strips_finder_info_before_verifying_and_moves_app(tmp_path)
 # ---------- downloads and installs ----------
 
 def test_install_app_copies_dmg_contents_to_work_dir(tmp_path):
-    work, calls = su.CACHE / "work" / "Zen", []
+    work, calls, mnt = su.CACHE / "work" / "Zen", [], tmp_path / "mnt"
+    for d in ("Zen.app", ".Trashes", ".fseventsd"):
+        (mnt / d).mkdir(parents=True)
+    (mnt / "Applications").symlink_to("/Applications")
     with mock.patch.object(su, "download", side_effect=fake_download("Zen.dmg", b"img")), mock.patch.object(su, "sniff", return_value="dmg"), \
-         mock.patch.object(su, "mounted", return_value=contextlib.nullcontext(tmp_path / "mnt")), \
+         mock.patch.object(su, "mounted", return_value=contextlib.nullcontext(mnt)), \
          mock.patch.object(su, "run", side_effect=record_run(calls)), mock.patch.object(su, "replace_app") as replace:
         su.install_app(fake_app("Zen"), "https://x", None)
-    assert calls == [["ditto", str(tmp_path / "mnt"), str(work / "x")]]
+    assert [c for c in calls if c[0] == "ditto"] == [["ditto", str(mnt / "Zen.app"), str(work / "x" / "Zen.app")]]
     replace.assert_called_once_with(mock.ANY, work / "x")
 
 
@@ -1000,13 +1041,37 @@ def test_merge_fallbacks_fills_in_only_where_no_other_plugin_knows_the_version()
                     ("updater", "VNC Viewer"), ("updater", "Only Updater Knows")]
 
 
-def test_updater_rows_skip_formulas_and_set_undo_from_backups(tmp_path):
+
+@pytest.mark.parametrize(("signer", "ok"), [("Hashicorp, Inc. (D38WU7D763)", True), ("Someone Else (ABCDE12345)", False)])
+def test_install_pkg_checks_the_signing_team_id(signer, ok):
+    sig = f"   Status: signed by a developer certificate issued by Apple for distribution\n    1. Developer ID Installer: {signer}\n"
+    with mock.patch.object(su, "run", return_value=SimpleNamespace(stdout=sig)) as run, mock.patch.object(su, "step"):
+        if ok:
+            su.install_pkg("v.pkg", team="D38WU7D763")
+            assert run.call_args[0][0][:3] == ["sudo", "installer", "-pkg"]
+        else:
+            with pytest.raises(RuntimeError, match="not signed by team D38WU7D763"):
+                su.install_pkg("v.pkg", team="D38WU7D763")
+
+
+def test_results_color_failures_red():
+    items = [su.Item("a", "1", "2", "update", plugin="p", result="failed: boom"),
+             su.Item("b", "1", "2", "update", plugin="p", result="applied")]
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=120, force_terminal=True, color_system="standard")):
+        su.show(items, "t")
+    text = out.getvalue()
+    assert "\x1b[31mfailed: boom" in text and "\x1b[32mapplied" in text
+
+
+def test_updater_rows_skip_brew_formulas_and_casks_and_set_undo_from_backups(tmp_path):
     up = PLUGINS["updater"]
     outdated = su.json.dumps([
         {"name": "VNC Viewer", "bundle_id": "com.realvnc.vncviewer", "current_version": "6.21.1109 (r45988)",
          "latest_version": "8.6.2", "source": "brew-info"},
         {"name": "omp", "bundle_id": "homebrew.formula.omp", "current_version": "19.4.4", "latest_version": "19.4.7",
-         "source": "formula"}])
+         "source": "formula"},
+        {"name": "1password-cli", "bundle_id": "homebrew.cask.1password-cli", "current_version": "2.41.1",
+         "latest_version": "2.43.0", "source": "brew"}])
     cfg = tmp_path / "config.yaml"
     for backups, undo in (("pinned_apps: []\nmax_backups: 2\n", {"argv": ["updater", "rollback", "VNC Viewer"]}),
                           ("max_backups: 0\n", None)):
@@ -1023,7 +1088,7 @@ def test_updater_rows_skip_formulas_and_set_undo_from_backups(tmp_path):
 ])
 def test_updater_apply_reports_skips(stdout, skip):
     up = PLUGINS["updater"]
-    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=stdout)) as run:
+    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=stdout, returncode=0)) as run:
         if skip:
             with pytest.raises(su.Skip, match=skip.replace("(", r"\(")):
                 up.update("com.realvnc.vncviewer")
@@ -1032,12 +1097,28 @@ def test_updater_apply_reports_skips(stdout, skip):
     assert run.call_args[0][0] == ["updater", "update", "--bundle-id", "com.realvnc.vncviewer"]
 
 
+USAGE = "Usage:\n  updater update [app-name] [flags]\n\nFlags:\n  -h, --help   help for update\n\n"
+
+
+@pytest.mark.parametrize(("error", "exc"), [
+    ('automatic update failed: candidate bundle identifier "a" does not match; opened app for manual update', su.Skip),
+    ("download failed: 404", RuntimeError),
+])
+def test_updater_apply_reports_only_its_error_line(error, exc):
+    up = PLUGINS["updater"]
+    out = f"Updating X (1 -> 2) via brew-info...\nError: {error}\n{USAGE}\n{error}\n"
+    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=out, stderr="", returncode=1)), pytest.raises(exc) as e:
+        up.update("com.x")
+    assert str(e.value) == f"updater: {error}"
+
+
 def test_topgrade_lists_active_uncovered_steps_and_marks_heavy_opaque():
     tg = PLUGINS["topgrade"]
     probed = []
     def fake_out(argv, **kw):
         if argv[1] == "--help":
             return "  --only <STEP>...\n    [possible values: brew_cask, containers, microsoft_office, node, zed]\n"
+        assert kw["env"] == {"TOPGRADE_SKIP_BRKC_NOTIFY": "true"}
         step = argv[-1]
         probed.append(step)
         title = {"brew_cask": "Brew - Cask", "containers": "Containers", "node": "Node Package Manager", "zed": "Zed"}.get(step)
@@ -1053,6 +1134,7 @@ def test_topgrade_lists_active_uncovered_steps_and_marks_heavy_opaque():
     with mock.patch.object(tg, "run") as run:
         rows[1].apply()
     assert run.call_args[0][0] == ["topgrade", "--no-ask-retry", "--notify-end", "never", "--only", "zed", "--yes"]
+    assert run.call_args.kwargs["env"] == {"TOPGRADE_SKIP_BRKC_NOTIFY": "true"}
 
 
 def test_topgrade_covered_steps_come_from_plugin_declarations():
@@ -1128,20 +1210,37 @@ Software Update found the following new or updated software:
 
 def test_macos_restart_and_non_os_updates():
     mac = PLUGINS["macos"]
-    with mock.patch.object(mac, "out", return_value="14.5"), \
+    safari = su.App(Path("/Applications/Safari.app"), "Safari", "com.apple.Safari", "17.6", "19618", False, None)
+    outs = {"sw_vers": "14.5", "pkgutil": "package-id: x\nversion: 15.3.0.0.1.1708646388\n"}
+    with mock.patch.object(mac, "out", side_effect=lambda argv: outs[argv[0]]), \
+         mock.patch.object(mac, "apps", return_value=[safari]), \
          mock.patch.object(mac, "run", return_value=SimpleNamespace(stdout=SOFTWAREUPDATE, stderr="")):
         rows = {r.name: r for r in mac.check(SimpleNamespace(list_all=False))}
-    minor, major = rows["macOS Sonoma 14.6-23G80"], rows["macOS Sequoia 15.2-24C101"]
-    assert (minor.current, minor.note, bool(minor.apply)) == ("14.5", "macOS Sonoma 14.6 (restart)", True)
-    assert major.apply is None and "major upgrade" in major.note
-    for label in ("Safari18.1SonomaAuto-18.1", "Command Line Tools for Xcode-16.0"):
-        assert rows[label].apply and rows[label].current == "" and "major" not in rows[label].note
+    assert {n: (r.current, r.latest, r.note, bool(r.apply)) for n, r in rows.items()} == {
+        "macOS 14": ("14.5", "14.6", "restart", True),
+        "macOS 15": ("14.5", "15.2", "restart; install from System Settings", False),
+        "Safari": ("17.6", "18.1", "", True),
+        "Command Line Tools for Xcode": ("15.3.0.0.1.1708646388", "16.0", "", True)}
+    assert rows["Safari"].level == "major" and [n for n, r in rows.items() if r.restart] == ["macOS 14"]
     with mock.patch.object(mac, "run") as run:
-        minor.apply()
-    assert run.call_args[0][0][-1] == "-R"
+        rows["macOS 14"].apply()
+    assert run.call_args[0][0][-3:] == ["macOS Sonoma 14.6-23G80", "--agree-to-license", "-R"]
     with mock.patch.object(mac, "run") as run:
-        rows["Safari18.1SonomaAuto-18.1"].apply()
-    assert "-R" not in run.call_args[0][0]
+        rows["Safari"].apply()
+    assert run.call_args[0][0][-2:] == ["Safari18.1SonomaAuto-18.1", "--agree-to-license"]
+    rows["macOS 14"].restart = False  # apply clears it when a later update restarts
+    with mock.patch.object(mac, "run") as run:
+        rows["macOS 14"].apply()
+    assert run.call_args[0][0][-1] == "--agree-to-license"
+
+
+def test_macos_lists_the_installed_os_only_without_an_update_for_it():
+    mac = PLUGINS["macos"]
+    for stdout, names in ((SOFTWAREUPDATE, ["macOS 14", "macOS 15"]), ("No new software available.\n", ["macOS 14"])):
+        with mock.patch.object(mac, "out", return_value="14.5"), mock.patch.object(mac, "installed", return_value=""), \
+             mock.patch.object(mac, "run", return_value=SimpleNamespace(stdout=stdout, stderr="")):
+            rows = mac.check(SimpleNamespace(list_all=True))
+        assert [r.name for r in rows if r.name.startswith("macOS")] == names
 
 
 def test_replace_app_ignores_the_applications_link_in_a_disk_image(tmp_path):
@@ -1303,6 +1402,21 @@ def test_brew_reads_installed_cask_apps_from_receipts_including_taps(tmp_path):
             assert (brew.cask_app("updater"), brew.cask_app("foo")) == ("Updater", "Foo Bar")
     finally:
         brew.installed_casks.cache_clear()
+
+
+@pytest.mark.parametrize(("token", "env"), [("gho_x", {"GITHUB_TOKEN": "gho_x"}), ("", None)])
+def test_bun_upgrade_passes_the_gh_token(token, env):
+    bun = PLUGINS["bun"]
+    with mock.patch.object(bun, "github_token", return_value=token), mock.patch.object(bun, "run") as run:
+        bun.upgrade()
+    assert run.call_args.kwargs["env"] == env
+
+
+def test_wipe_clears_immutable_flags(tmp_path):
+    (d := tmp_path / "work" / "x" / ".fseventsd").mkdir(parents=True)
+    su.run(["chflags", "uchg", d])
+    su.wipe(tmp_path / "work")
+    assert not (tmp_path / "work").exists()
 
 
 if __name__ == "__main__":

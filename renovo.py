@@ -82,7 +82,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 # Plugins `import renovo`; make that resolve to this module even when run as __main__.
 sys.modules.setdefault("renovo", sys.modules[__name__])
@@ -199,19 +199,20 @@ class Item:
     name: str
     current: str | None = None
     latest: str | None = None
-    status: str = "ok"  # ok | update | opaque (may update; applied only via --only or --opaque) | unknown | managed | pinned | eol | error
+    status: str = "ok"  # ok | update | manual (an update with no apply; the note says how) | opaque (may update; applied only via --only or --opaque) | unknown | managed | pinned | eol | error
     note: str = ""
     undo: dict | None = None
     result: str | None = None
     plugin: str = ""
     app: str | None = None  # the app bundle (name without .app) this row updates, for skip_apps and hosting()
+    restart: bool = False  # applying restarts the Mac: apply runs these last and clears it on all but the last
     apply: Callable | None = field(default=None, repr=False)
 
     @property
     def level(self):
         """An update's size: major | minor | patch, or "?" when the versions can't be sized (always for opaque rows);
-        None unless the status is update or opaque."""
-        return (bump(self.current, self.latest) or "?") if self.status in ACTIONABLE else None
+        None unless the status is in SIZED."""
+        return (bump(self.current, self.latest) or "?") if self.status in SIZED else None
 
     def to_json(self):
         d = asdict(self)
@@ -257,7 +258,9 @@ def as_invoker(argv, env):
         return argv[1:] if os.geteuid() == 0 else argv
     if not SUDO_USER:
         return argv
-    return ["sudo", "-u", SUDO_USER, "-H", "env", *(f"{k}={v}" for k, v in {"PATH": os.environ["PATH"], **env}.items()), *argv]
+    # env values reach the child through sudo's preserved environment, not argv: argv is logged and visible in ps.
+    keep = [f"--preserve-env={','.join(env)}"] if env else []
+    return ["sudo", *keep, "-u", SUDO_USER, "-H", "env", f"PATH={os.environ['PATH']}", *argv]
 
 
 # Slack so a narrowed terminal can't re-wrap the last live frame past what rich erases.
@@ -359,7 +362,7 @@ class Activity:
     def result_line(self, result):
         """Final ✓/✗ line; in verbose mode activity() already printed the heading."""
         ok = result == "applied"
-        color = "green" if ok else "red"
+        color = RESULT_STYLE.get(result.split(":")[0], "red")
         mark = ("✓ " if ok else "✗ ", color)
         if self.verbose:
             return Text.assemble("  ", mark, (result, color), f" ({self.elapsed()})")
@@ -605,16 +608,23 @@ def is_newer(latest, current):
 LEVELS = ["major", "minor", "patch"]  # valid --level / config `level` values, largest first
 
 
+def revision(version):
+    """A Homebrew rebuild's _N suffix ("1.17.0_2" -> 2), else 0."""
+    return int(m.group(1)) if (m := re.search(r"_(\d+)$", version or "")) else 0
+
+
 def bump(current, latest):
-    """major | minor | patch from the first component that differs (over the shared prefix, as in is_newer; a 4th
-    component counts as patch), or None when latest isn't newer or the versions don't look semantic: a single number
+    """major | minor | patch from the first component that differs (a 4th component, one added to the shared prefix,
+    or a Homebrew _N revision counts as patch), or None when latest isn't newer or the versions don't look semantic: a single number
     (build numbers) or a first component >= 1000 (dates such as 2024.10)."""
     pair = vpair(latest, current)
     if not pair or min(map(len, pair)) < 2 or max(pair[0][0], pair[1][0]) >= 1000:
         return None
     lt, c = pair
     k = next((k for k, (a, b) in enumerate(zip(lt, c)) if a != b), None)
-    return LEVELS[min(k, 2)] if k is not None and lt[k] > c[k] else None
+    if k is None:
+        return "patch" if any(lt[len(c):]) or revision(latest) > revision(current) else None
+    return LEVELS[min(k, 2)] if lt[k] > c[k] else None
 
 
 def up_to_date(items, installed, note=""):
@@ -662,10 +672,13 @@ def http_text(url, **kw):
 
 
 @once
+def github_token():
+    """The gh CLI's token, or "": the unauthenticated API allows 60 requests/hour per IP, shared by every tool."""
+    return (shutil.which("gh") and out(["gh", "auth", "token"])) or ""
+
+
 def github_headers():
-    """Authenticate with the gh CLI's token when available: unauthenticated API allows 60 requests/hour."""
-    token = shutil.which("gh") and out(["gh", "auth", "token"])
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return {"Authorization": f"Bearer {token}"} if (token := github_token()) else {}
 
 
 def github_latest(repo):
@@ -1043,11 +1056,20 @@ def prune_downloads():
             shutil.rmtree(d, ignore_errors=True)
 
 
+def wipe(d: Path):
+    """rmtree, clearing immutable (uchg) flags only if something survives, e.g. a disk image's .fseventsd."""
+    shutil.rmtree(d, ignore_errors=True)
+    if d.exists():
+        run(["chflags", "-R", "nouchg", d])
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def install_app(app: App, url, sha256, key=None):
     """Download url (zip/dmg/tar/pkg), verify checksum and code-signing team, swap the app in place. key (default:
     the app's name) names both the scratch dir and the kept download (kept_download), so a retry reuses it."""
     key = key or app.name
     work = CACHE / "work" / key
+    wipe(work)  # a stale one from a run that couldn't clean up
     try:
         with kept_download(url, key, sha256) as (f, kind):
             if kind == "pkg":
@@ -1059,13 +1081,15 @@ def install_app(app: App, url, sha256, key=None):
                     for d in (work, src):
                         os.chown(d, INVOKER_UID, -1)
                 if kind == "dmg":  # copy out of the read-only image so replace_app can strip Finder info and move it
-                    with mounted(f) as mnt:
-                        run(["ditto", mnt, src], check=True)
+                    with mounted(f) as mnt:  # skip volume metadata (.Trashes, .fseventsd): often unreadable
+                        for p in Path(mnt).iterdir():
+                            if not p.name.startswith(".") and not p.is_symlink():
+                                run(["ditto", p, src / p.name], check=True)
                 else:
                     run(["ditto", "-xk", f, src] if kind == "zip" else ["tar", "-xf", f, "-C", src], check=True)
                 replace_app(app, src)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        wipe(work)
 
 
 def app_bundles(d: Path, depth=3):
@@ -1123,14 +1147,14 @@ def replace_app(app: App, src: Path):
             run(["open", app.path])
 
 
-def install_pkg(pkg, signer=None):
-    """Install a pkg signed with an Apple-issued certificate (and by `signer`, when given)."""
+def install_pkg(pkg, team=None):
+    """Install a pkg signed with an Apple-issued certificate (and by Developer ID team `team`, when given)."""
     step("verifying package signature")
     sig = run(["pkgutil", "--check-signature", pkg]).stdout
     if "signed by a developer certificate issued by Apple" not in sig and "Apple Root" not in sig:
         raise RuntimeError(f"pkg not Apple-trusted signed:\n{sig}")
-    if signer and signer not in sig:
-        raise RuntimeError(f"pkg not signed by {signer}:\n{sig}")
+    if team and f"({team})" not in sig:  # the team ID, not the name: HashiCorp signs as "Hashicorp, Inc."
+        raise RuntimeError(f"pkg not signed by team {team}:\n{sig}")
     with unskippable("installing the package"):
         run(["sudo", "installer", "-pkg", pkg, "-target", "/"], check=True)
 
@@ -1293,6 +1317,8 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
     for i in items:
         if i.app in skip:
             i.status, i.latest, i.note, i.apply, i.undo = "managed", None, "skipped (config)", None, None
+        elif i.status == "update" and not i.apply:
+            i.status = "manual"
     rank = {names[m]: getattr(m, "ORDER", 50) for m in mods}
     return sorted(items, key=lambda i: (rank.get(i.plugin, 50), i.plugin, i.name.lower()))
 
@@ -1328,9 +1354,11 @@ def offer_helpers():
 # ---------- output ----------
 
 ACTIONABLE = {"update", "opaque"}  # statuses apply can act on (opaque only when asked for)
-STYLE = {"ok": "green", "update": "bold yellow", "opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
+SIZED = ACTIONABLE | {"manual"}  # statuses with an update size (Level column, --level)
+STYLE = {"ok": "green", "update": "bold yellow", "manual": "yellow", "opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
          "eol": "dark_orange", "error": "red"}
 STATUSES = [*STYLE, "all"]  # valid --status / config `status` values
+RESULT_STYLE = {"applied": "green", "skipped": "yellow", "failed": "red"}
 LEVEL_STYLE = {"major": "dark_orange", "minor": "yellow", "patch": "green", "?": "dim"}
 
 
@@ -1359,7 +1387,7 @@ def limit(selected):
 
 def within(item, level):
     """False for an update larger than `level`; an unsized update ("?") counts as major."""
-    return item.status not in ACTIONABLE or LEVELS.index(level) <= (LEVELS.index(item.level) if item.level in LEVELS else 0)
+    return item.status not in SIZED or LEVELS.index(level) <= (LEVELS.index(item.level) if item.level in LEVELS else 0)
 
 
 def show(items, title, shown=None, level="major"):
@@ -1374,13 +1402,21 @@ def show(items, title, shown=None, level="major"):
     t.add_column("Note", overflow="fold", max_width=48)
     for i in rows:
         t.add_row(i.plugin, i.name, i.current or "", i.latest or "", f"[{LEVEL_STYLE[i.level]}]{i.level}[/]" if i.level else "",
-                  f"[{STYLE.get(i.status, '')}]{i.result or i.status}[/]",
+                  f"[{RESULT_STYLE.get((i.result or '').split(':')[0], STYLE.get(i.status, ''))}]{i.result or i.status}[/]",
                   "yes" if i.undo else ("no" if i.status in ACTIONABLE else ""), i.note)
     console.print(t)
     if shown and (hidden := sorted({i.status for i in items} - shown)):
         console.print(f"[dim]{sum(i.status not in shown for i in items)} {'/'.join(hidden)} row(s) hidden — `--status all` to show[/]")
     if over:
         console.print(f"[dim]{over} update(s) larger than {level} hidden — `--level major` to show[/]")
+
+
+def manual_steps(items, shown, level):
+    """How to install the shown updates renovo can't apply itself; printed last in check and apply."""
+    if todo := [i for i in items if i.status == "manual" and "manual" in shown and within(i, level)]:
+        console.print(f"\n[bold]{len(todo)} update(s) to install manually:[/]")
+        for i in todo:
+            console.print(f"  {i.plugin}: {i.name} {i.current or '?'} → {i.latest} — {i.note}")
 
 
 # ---------- apply / undo ----------
@@ -1430,14 +1466,23 @@ def write_manifest(d: Path, items):
 
 
 def cmd_apply(args):
-    global LOG, SKIP_RUNNING
+    global SKIP_RUNNING
     need_tty(args, "apply")
     SKIP_RUNNING = config().get("skip_running", False) if args.skip_running is None else args.skip_running
     shown, level = statuses(args.status), limit(args.level)
     items = check_all(args.only, args.exclude, shown, opt_in=args.os)  # OPT_IN sources aren't even checked without --os
     runs = ACTIONABLE if args.opaque or args.only else {"update"}  # opaque rows only when asked for
-    todo = [i for i in items if i.status in runs and i.apply and within(i, level)]
+    todo = sorted((i for i in items if i.status in runs and i.apply and within(i, level)), key=lambda i: i.restart)
+    for i in [i for i in todo if i.restart][:-1]:
+        i.restart = False  # only the last restarting update restarts; the earlier ones finish with it
     show(items, "Current state", shown, level)
+    apply_todo(args, items, todo)
+    manual_steps(items, shown, level)
+
+
+def apply_todo(args, items, todo):
+    """Confirm and apply todo, snapshotting first so the run can be undone."""
+    global LOG
     for i, app in hosting(todo):
         i.result = f"skipped: renovo is running inside {app}; update it from another terminal"
         console.print(fit(Text.assemble(("✗ ", "red"), f"{i.plugin}: {i.name} {i.current} → {i.latest}  ", (i.result, "red"))))
@@ -1579,6 +1624,7 @@ def main():
             print(json.dumps([i.to_json() for i in items if i.status in shown and within(i, level)], indent=2))
         else:
             show(items, "renovo check", shown, level)
+            manual_steps(items, shown, level)
     else:
         {"apply": cmd_apply, "undo": cmd_undo, "snapshots": cmd_snapshots}[args.cmd](args)
 
