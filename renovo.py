@@ -1067,8 +1067,10 @@ def install_app(app: App, url, sha256, key=None):
                     for d in (work, src):
                         os.chown(d, INVOKER_UID, -1)
                 if kind == "dmg":  # copy out of the read-only image so replace_app can strip Finder info and move it
-                    with mounted(f) as mnt:
-                        run(["ditto", mnt, src], check=True)
+                    with mounted(f) as mnt:  # skip volume metadata (.Trashes, .fseventsd): often unreadable
+                        for p in Path(mnt).iterdir():
+                            if not p.name.startswith(".") and not p.is_symlink():
+                                run(["ditto", p, src / p.name], check=True)
                 else:
                     run(["ditto", "-xk", f, src] if kind == "zip" else ["tar", "-xf", f, "-C", src], check=True)
                 replace_app(app, src)
@@ -1131,14 +1133,14 @@ def replace_app(app: App, src: Path):
             run(["open", app.path])
 
 
-def install_pkg(pkg, signer=None):
-    """Install a pkg signed with an Apple-issued certificate (and by `signer`, when given)."""
+def install_pkg(pkg, team=None):
+    """Install a pkg signed with an Apple-issued certificate (and by Developer ID team `team`, when given)."""
     step("verifying package signature")
     sig = run(["pkgutil", "--check-signature", pkg]).stdout
     if "signed by a developer certificate issued by Apple" not in sig and "Apple Root" not in sig:
         raise RuntimeError(f"pkg not Apple-trusted signed:\n{sig}")
-    if signer and signer not in sig:
-        raise RuntimeError(f"pkg not signed by {signer}:\n{sig}")
+    if team and f"({team})" not in sig:  # the team ID, not the name: HashiCorp signs as "Hashicorp, Inc."
+        raise RuntimeError(f"pkg not signed by team {team}:\n{sig}")
     with unskippable("installing the package"):
         run(["sudo", "installer", "-pkg", pkg, "-target", "/"], check=True)
 
@@ -1308,15 +1310,15 @@ def check_all(only=None, exclude=None, shown=(), opt_in=True):
 
 
 def merge_fallbacks(items, fallback_plugins):
-    """One row per app. Rows are the same app when they update the same bundle (Item.app), or, without one, share a
-    name (ignoring case). A FALLBACK plugin's row is kept only where no other plugin knows the app's version, and then
+    """One row per app. Rows are the same app when they update the same bundle (Item.app) or share a name
+    (ignoring case): updater's 1password-cli row is brew's cask row. A FALLBACK plugin's row is kept only where no other plugin knows the app's version, and then
     replaces their `unknown` rows; an `unknown` row also gives way to another plugin's row that versions the same
     app (a brew cask's, say)."""
-    key = {id(i): ("app", i.app.lower()) if i.app else ("name", i.name.lower()) for i in items}
-    known = {key[id(i)] for i in items if i.plugin not in fallback_plugins and i.status != "unknown"}
-    filled = {key[id(i)] for i in items if i.plugin in fallback_plugins} - known
-    keep = lambda i: (key[id(i)] not in known if i.plugin in fallback_plugins
-                      else i.status != "unknown" or key[id(i)] not in known | filled)
+    keys = {id(i): {("name", i.name.lower()), *([("app", i.app.lower())] if i.app else [])} for i in items}
+    known = set().union(*(keys[id(i)] for i in items if i.plugin not in fallback_plugins and i.status != "unknown"))
+    filled = set().union(*(keys[id(i)] for i in items if i.plugin in fallback_plugins)) - known
+    keep = lambda i: (not keys[id(i)] & known if i.plugin in fallback_plugins
+                      else i.status != "unknown" or not keys[id(i)] & (known | filled))
     return [i for i in items if keep(i)]
 
 
@@ -1342,6 +1344,7 @@ SIZED = ACTIONABLE | {"manual"}  # statuses with an update size (Level column, -
 STYLE = {"ok": "green", "update": "bold yellow", "manual": "yellow","opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
          "eol": "dark_orange", "error": "red"}
 STATUSES = [*STYLE, "all"]  # valid --status / config `status` values
+RESULT_STYLE = {"applied": "green", "skipped": "yellow", "failed": "red"}
 LEVEL_STYLE = {"major": "dark_orange", "minor": "yellow", "patch": "green", "?": "dim"}
 
 
@@ -1385,7 +1388,7 @@ def show(items, title, shown=None, level="major"):
     t.add_column("Note", overflow="fold", max_width=48)
     for i in rows:
         t.add_row(i.plugin, i.name, i.current or "", i.latest or "", f"[{LEVEL_STYLE[i.level]}]{i.level}[/]" if i.level else "",
-                  f"[{STYLE.get(i.status, '')}]{i.result or i.status}[/]",
+                  f"[{RESULT_STYLE.get((i.result or '').split(':')[0], STYLE.get(i.status, ''))}]{i.result or i.status}[/]",
                   "yes" if i.undo else ("no" if i.status in ACTIONABLE else ""), i.note)
     console.print(t)
     if shown and (hidden := sorted({i.status for i in items} - shown)):

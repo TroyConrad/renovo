@@ -808,12 +808,15 @@ def test_replace_app_strips_finder_info_before_verifying_and_moves_app(tmp_path)
 # ---------- downloads and installs ----------
 
 def test_install_app_copies_dmg_contents_to_work_dir(tmp_path):
-    work, calls = su.CACHE / "work" / "Zen", []
+    work, calls, mnt = su.CACHE / "work" / "Zen", [], tmp_path / "mnt"
+    for d in ("Zen.app", ".Trashes", ".fseventsd"):
+        (mnt / d).mkdir(parents=True)
+    (mnt / "Applications").symlink_to("/Applications")
     with mock.patch.object(su, "download", side_effect=fake_download("Zen.dmg", b"img")), mock.patch.object(su, "sniff", return_value="dmg"), \
-         mock.patch.object(su, "mounted", return_value=contextlib.nullcontext(tmp_path / "mnt")), \
+         mock.patch.object(su, "mounted", return_value=contextlib.nullcontext(mnt)), \
          mock.patch.object(su, "run", side_effect=record_run(calls)), mock.patch.object(su, "replace_app") as replace:
         su.install_app(fake_app("Zen"), "https://x", None)
-    assert calls == [["ditto", str(tmp_path / "mnt"), str(work / "x")]]
+    assert calls == [["ditto", str(mnt / "Zen.app"), str(work / "x" / "Zen.app")]]
     replace.assert_called_once_with(mock.ANY, work / "x")
 
 
@@ -1032,6 +1035,33 @@ def test_merge_fallbacks_fills_in_only_where_no_other_plugin_knows_the_version()
     kept = [(i.plugin, i.name) for i in su.merge_fallbacks(rows, {"updater"})]
     assert kept == [("apps", "GraphicConverter 12"), ("apps", "Slack"),
                     ("updater", "VNC Viewer"), ("updater", "Only Updater Knows")]
+
+
+def test_merge_fallbacks_matches_by_name_when_only_one_row_has_a_bundle():
+    rows = [su.Item("1password-cli", "2.41.1", "2.43.0", "update", plugin="brew"),
+            su.Item("1password-cli", "2.41.1", "2.43.0", "update", plugin="updater", app="1password-cli")]
+    assert [i.plugin for i in su.merge_fallbacks(rows, {"updater"})] == ["brew"]
+
+
+@pytest.mark.parametrize(("signer", "ok"), [("Hashicorp, Inc. (D38WU7D763)", True), ("Someone Else (ABCDE12345)", False)])
+def test_install_pkg_checks_the_signing_team_id(signer, ok):
+    sig = f"   Status: signed by a developer certificate issued by Apple for distribution\n    1. Developer ID Installer: {signer}\n"
+    with mock.patch.object(su, "run", return_value=SimpleNamespace(stdout=sig)) as run, mock.patch.object(su, "step"):
+        if ok:
+            su.install_pkg("v.pkg", team="D38WU7D763")
+            assert run.call_args[0][0][:3] == ["sudo", "installer", "-pkg"]
+        else:
+            with pytest.raises(RuntimeError, match="not signed by team D38WU7D763"):
+                su.install_pkg("v.pkg", team="D38WU7D763")
+
+
+def test_results_color_failures_red():
+    items = [su.Item("a", "1", "2", "update", plugin="p", result="failed: boom"),
+             su.Item("b", "1", "2", "update", plugin="p", result="applied")]
+    with mock.patch.object(su, "console", su.Console(file=(out := io.StringIO()), width=120, force_terminal=True, color_system="standard")):
+        su.show(items, "t")
+    text = out.getvalue()
+    assert "\x1b[31mfailed: boom" in text and "\x1b[32mapplied" in text
 
 
 def test_updater_rows_skip_formulas_and_set_undo_from_backups(tmp_path):
