@@ -211,7 +211,7 @@ class Item:
     @property
     def level(self):
         """An update's size: major | minor | patch, or "?" when the versions can't be sized (always for opaque rows);
-        None unless the status is update, manual or opaque."""
+        None unless the status is in SIZED."""
         return (bump(self.current, self.latest) or "?") if self.status in SIZED else None
 
     def to_json(self):
@@ -360,7 +360,7 @@ class Activity:
     def result_line(self, result):
         """Final ✓/✗ line; in verbose mode activity() already printed the heading."""
         ok = result == "applied"
-        color = "green" if ok else "red"
+        color = RESULT_STYLE.get(result.split(":")[0], "red")
         mark = ("✓ " if ok else "✗ ", color)
         if self.verbose:
             return Text.assemble("  ", mark, (result, color), f" ({self.elapsed()})")
@@ -622,7 +622,7 @@ def bump(current, latest):
     k = next((k for k, (a, b) in enumerate(zip(lt, c)) if a != b), None)
     if k is None:
         return "patch" if len(lt) > len(c) or revision(latest) > revision(current) else None
-    return LEVELS[min(k, 2)] if k is not None and lt[k] > c[k] else None
+    return LEVELS[min(k, 2)] if lt[k] > c[k] else None
 
 
 def up_to_date(items, installed, note=""):
@@ -1055,7 +1055,8 @@ def prune_downloads():
 
 
 def wipe(d: Path):
-    """rmtree that first clears immutable flags, which ditto copies (a disk image's .fseventsd is uchg)."""
+    """rmtree, clearing immutable (uchg) flags only if something survives, e.g. a disk image's .fseventsd."""
+    shutil.rmtree(d, ignore_errors=True)
     if d.exists():
         run(["chflags", "-R", "nouchg", d])
         shutil.rmtree(d, ignore_errors=True)
@@ -1352,7 +1353,7 @@ def offer_helpers():
 
 ACTIONABLE = {"update", "opaque"}  # statuses apply can act on (opaque only when asked for)
 SIZED = ACTIONABLE | {"manual"}  # statuses with an update size (Level column, --level)
-STYLE = {"ok": "green", "update": "bold yellow", "manual": "yellow","opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
+STYLE = {"ok": "green", "update": "bold yellow", "manual": "yellow", "opaque": "blue", "unknown": "dim", "managed": "cyan", "pinned": "magenta",
          "eol": "dark_orange", "error": "red"}
 STATUSES = [*STYLE, "all"]  # valid --status / config `status` values
 RESULT_STYLE = {"applied": "green", "skipped": "yellow", "failed": "red"}

@@ -10,9 +10,13 @@ TOPGRADE_STEPS = ["system"]
 CLT_PKG = "com.apple.pkg.CLTools_Executables"
 
 
+def apple_apps():
+    return [a for a in apps() if a.bundle_id.startswith("com.apple.")]
+
+
 def claims(ctx):
     """Apple's own apps update with macOS (or the App Store)."""
-    return {a.name for a in apps() if a.bundle_id.startswith("com.apple.")}
+    return {a.name for a in apple_apps()}
 
 
 def updates(text):
@@ -30,7 +34,7 @@ def installed(name):
     if name.startswith("Command Line Tools"):
         m = re.search(r"^version: (\S+)", out(["pkgutil", "--pkg-info", CLT_PKG]), re.MULTILINE)
         return m.group(1) if m else ""
-    app = next((a for a in apps() if a.title == name and a.bundle_id.startswith("com.apple.")), None)
+    app = next((a for a in apple_apps() if a.title == name), None)
     return app.short if app else ""
 
 
@@ -49,7 +53,7 @@ def check(ctx):
         name = f"macOS {major(ver)}" if is_os else re.sub(r"\s+[\d.]+$", "", title)  # versions only in Current/Latest
         current = cur if is_os else installed(name)
         if is_os and major(ver) != major(cur):
-            note = "; ".join([*(["restart"] if restart else []), "install from System Settings"])
+            note = ("restart; " if restart else "") + "install from System Settings"
             items.append(Item(name, current, ver, "update", note))  # no apply: shown as manual
             continue
         argv = ["sudo", "softwareupdate", "-i", label, "--agree-to-license", *(["-R"] if restart else [])]

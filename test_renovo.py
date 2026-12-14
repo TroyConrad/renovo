@@ -1390,10 +1390,6 @@ def test_brew_reads_installed_cask_apps_from_receipts_including_taps(tmp_path):
         brew.installed_casks.cache_clear()
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
-
-
 @pytest.mark.parametrize(("token", "env"), [("gho_x", {"GITHUB_TOKEN": "gho_x"}), ("", None)])
 def test_bun_upgrade_passes_the_gh_token(token, env):
     bun = PLUGINS["bun"]
@@ -1407,3 +1403,7 @@ def test_wipe_clears_immutable_flags(tmp_path):
     su.run(["chflags", "uchg", d])
     su.wipe(tmp_path / "work")
     assert not (tmp_path / "work").exists()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
