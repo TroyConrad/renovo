@@ -22,7 +22,12 @@ def backups_on():
 
 
 def update(bundle_id):
-    stdout = run(["updater", "update", "--bundle-id", bundle_id], check=True).stdout or ""
+    p = run(["updater", "update", "--bundle-id", bundle_id])
+    stdout = p.stdout or ""
+    if p.returncode:  # cobra appends usage text: report only updater's own Error line
+        m = re.search(r"^Error: (.+)$", stdout + (p.stderr or ""), re.MULTILINE)
+        msg = m.group(1) if m else (p.stderr or stdout).strip()[-300:]
+        raise (Skip if "opened app for manual update" in msg else RuntimeError)(f"updater: {msg}")
     if m := re.search(r"Skipping .+? \((.+?)\)", stdout):
         raise Skip(f"updater: {m.group(1)}")
     if re.search(r" is up to date\.", stdout):

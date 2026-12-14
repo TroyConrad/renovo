@@ -1054,11 +1054,19 @@ def prune_downloads():
             shutil.rmtree(d, ignore_errors=True)
 
 
+def wipe(d: Path):
+    """rmtree that first clears immutable flags, which ditto copies (a disk image's .fseventsd is uchg)."""
+    if d.exists():
+        run(["chflags", "-R", "nouchg", d])
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def install_app(app: App, url, sha256, key=None):
     """Download url (zip/dmg/tar/pkg), verify checksum and code-signing team, swap the app in place. key (default:
     the app's name) names both the scratch dir and the kept download (kept_download), so a retry reuses it."""
     key = key or app.name
     work = CACHE / "work" / key
+    wipe(work)  # a stale one from a run that couldn't clean up
     try:
         with kept_download(url, key, sha256) as (f, kind):
             if kind == "pkg":
@@ -1078,7 +1086,7 @@ def install_app(app: App, url, sha256, key=None):
                     run(["ditto", "-xk", f, src] if kind == "zip" else ["tar", "-xf", f, "-C", src], check=True)
                 replace_app(app, src)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        wipe(work)
 
 
 def app_bundles(d: Path, depth=3):

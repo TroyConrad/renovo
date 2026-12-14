@@ -816,7 +816,7 @@ def test_install_app_copies_dmg_contents_to_work_dir(tmp_path):
          mock.patch.object(su, "mounted", return_value=contextlib.nullcontext(mnt)), \
          mock.patch.object(su, "run", side_effect=record_run(calls)), mock.patch.object(su, "replace_app") as replace:
         su.install_app(fake_app("Zen"), "https://x", None)
-    assert calls == [["ditto", str(mnt / "Zen.app"), str(work / "x" / "Zen.app")]]
+    assert [c for c in calls if c[0] == "ditto"] == [["ditto", str(mnt / "Zen.app"), str(work / "x" / "Zen.app")]]
     replace.assert_called_once_with(mock.ANY, work / "x")
 
 
@@ -1087,13 +1087,28 @@ def test_updater_rows_skip_formulas_and_set_undo_from_backups(tmp_path):
 ])
 def test_updater_apply_reports_skips(stdout, skip):
     up = PLUGINS["updater"]
-    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=stdout)) as run:
+    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=stdout, returncode=0)) as run:
         if skip:
             with pytest.raises(su.Skip, match=skip.replace("(", r"\(")):
                 up.update("com.realvnc.vncviewer")
         else:
             up.update("com.realvnc.vncviewer")
     assert run.call_args[0][0] == ["updater", "update", "--bundle-id", "com.realvnc.vncviewer"]
+
+
+USAGE = "Usage:\n  updater update [app-name] [flags]\n\nFlags:\n  -h, --help   help for update\n\n"
+
+
+@pytest.mark.parametrize(("error", "exc"), [
+    ('automatic update failed: candidate bundle identifier "a" does not match; opened app for manual update', su.Skip),
+    ("download failed: 404", RuntimeError),
+])
+def test_updater_apply_reports_only_its_error_line(error, exc):
+    up = PLUGINS["updater"]
+    out = f"Updating X (1 -> 2) via brew-info...\nError: {error}\n{USAGE}\n{error}\n"
+    with mock.patch.object(up, "run", return_value=mock.Mock(stdout=out, stderr="", returncode=1)), pytest.raises(exc) as e:
+        up.update("com.x")
+    assert str(e.value) == f"updater: {error}"
 
 
 def test_topgrade_lists_active_uncovered_steps_and_marks_heavy_opaque():
@@ -1385,3 +1400,10 @@ def test_bun_upgrade_passes_the_gh_token(token, env):
     with mock.patch.object(bun, "github_token", return_value=token), mock.patch.object(bun, "run") as run:
         bun.upgrade()
     assert run.call_args.kwargs["env"] == env
+
+
+def test_wipe_clears_immutable_flags(tmp_path):
+    (d := tmp_path / "work" / "x" / ".fseventsd").mkdir(parents=True)
+    su.run(["chflags", "uchg", d])
+    su.wipe(tmp_path / "work")
+    assert not (tmp_path / "work").exists()
