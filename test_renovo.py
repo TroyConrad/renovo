@@ -366,6 +366,9 @@ def test_show_counts_everything_but_hides_unselected_rows():
     ("7.2.2.88465", "7.2.2.88470", "patch"),
     ("8.0.2 (build 6302)", "10.0.1,6570", "major"),
     ("1.4", "1.17.2", "minor"),  # shared prefix only
+    ("26.10.0", "26.10.0.1", "patch"),  # added component
+    ("1.17.0_1", "1.17.0_2", "patch"),  # Homebrew revision
+    ("1.17.0_2", "1.17.0_1", None),
     ("Build 4200", "4215", None),  # a lone build number
     ("2024.10.1", "2024.11.0", None),  # date-like
     ("1.8.0", "1.7.1", None),

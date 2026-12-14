@@ -605,15 +605,22 @@ def is_newer(latest, current):
 LEVELS = ["major", "minor", "patch"]  # valid --level / config `level` values, largest first
 
 
+def revision(version):
+    """A Homebrew rebuild's _N suffix ("1.17.0_2" -> 2), else 0."""
+    return int(m.group(1)) if (m := re.search(r"_(\d+)$", version or "")) else 0
+
+
 def bump(current, latest):
-    """major | minor | patch from the first component that differs (over the shared prefix, as in is_newer; a 4th
-    component counts as patch), or None when latest isn't newer or the versions don't look semantic: a single number
+    """major | minor | patch from the first component that differs (a 4th component, one added to the shared prefix,
+    or a Homebrew _N revision counts as patch), or None when latest isn't newer or the versions don't look semantic: a single number
     (build numbers) or a first component >= 1000 (dates such as 2024.10)."""
     pair = vpair(latest, current)
     if not pair or min(map(len, pair)) < 2 or max(pair[0][0], pair[1][0]) >= 1000:
         return None
     lt, c = pair
     k = next((k for k, (a, b) in enumerate(zip(lt, c)) if a != b), None)
+    if k is None:
+        return "patch" if len(lt) > len(c) or revision(latest) > revision(current) else None
     return LEVELS[min(k, 2)] if k is not None and lt[k] > c[k] else None
 
 
