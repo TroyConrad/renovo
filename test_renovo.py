@@ -1041,6 +1041,7 @@ def test_topgrade_lists_active_uncovered_steps_and_marks_heavy_opaque():
     def fake_out(argv, **kw):
         if argv[1] == "--help":
             return "  --only <STEP>...\n    [possible values: brew_cask, containers, microsoft_office, node, zed]\n"
+        assert kw["env"] == {"TOPGRADE_SKIP_BRKC_NOTIFY": "true"}
         step = argv[-1]
         probed.append(step)
         title = {"brew_cask": "Brew - Cask", "containers": "Containers", "node": "Node Package Manager", "zed": "Zed"}.get(step)
@@ -1056,6 +1057,7 @@ def test_topgrade_lists_active_uncovered_steps_and_marks_heavy_opaque():
     with mock.patch.object(tg, "run") as run:
         rows[1].apply()
     assert run.call_args[0][0] == ["topgrade", "--no-ask-retry", "--notify-end", "never", "--only", "zed", "--yes"]
+    assert run.call_args.kwargs["env"] == {"TOPGRADE_SKIP_BRKC_NOTIFY": "true"}
 
 
 def test_topgrade_covered_steps_come_from_plugin_declarations():
